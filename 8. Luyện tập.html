@@ -1,0 +1,2261 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<script data-yk-sdk="1.1.0">
+/*! YK Learning SDK v1.1.0 — YooBook. Chép NGUYÊN VĂN, không sửa. Hợp đồng: skills/yoobook-hoc-lieu/references/tracking-contract.md */
+(function (w) {
+  "use strict";
+  if (w.YK && w.YK.__sdk) return;
+
+  var VERSION = "1.1.0";
+  var E = {
+    start: 40,
+    secView: 41,
+    secDone: 42,
+    answer: 43,
+    interact: 44,
+    media: 45,
+    complete: 46,
+    assist: 47,
+    step: 48,
+    work: 49,
+    round: 50,
+  };
+  var ALLOW = [
+    /^https:\/\/([a-z0-9-]+\.)*yoobook\.vn$/,
+    /^https:\/\/([a-z0-9-]+\.)*yoolife\.vn$/,
+    /^https:\/\/([a-z0-9-]+\.)*imaxhitech\.com(:\d+)?$/,
+    /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/,
+  ];
+  var MAX_JSON = 4000,
+    MAX_BUFFER = 300,
+    BATCH = 50,
+    FLUSH_MS = 300,
+    INIT_TIMEOUT_MS = 10000,
+    PING_MS = 10000,
+    MAX_IMG = 1400000;
+
+  var mode = "idle"; // idle | pending | on | off
+  var manifest = null,
+    host = null,
+    hostOrigin = null,
+    role = "guest",
+    locale = "vi";
+  var instanceId = uuid(),
+    buffer = [],
+    pendingWork = [],
+    outbox = [],
+    adds = { items: [], sections: [] };
+  var attempts = {},
+    shownAt = {},
+    round = 1,
+    flushTimer = null,
+    initTimer = null,
+    lastPing = 0;
+  var readyCbs = [],
+    readyState = null;
+
+  function uuid() {
+    try {
+      if (w.crypto && w.crypto.randomUUID) return w.crypto.randomUUID();
+    } catch (_) {}
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function (c) {
+      var r = (Math.random() * 16) | 0;
+      return (c === "x" ? r : (r & 3) | 8).toString(16);
+    });
+  }
+  function now() {
+    return Date.now();
+  }
+  function str(v) {
+    return v == null ? undefined : String(v).slice(0, 64);
+  }
+  function obj(v) {
+    return v && typeof v === "object" ? v : {};
+  }
+  function safe(fn) {
+    return function () {
+      try {
+        return fn.apply(null, arguments);
+      } catch (_) {
+        return undefined;
+      }
+    };
+  }
+  function clip(v) {
+    if (v === undefined) return undefined;
+    var s;
+    try {
+      s = JSON.stringify(v);
+    } catch (_) {
+      return { unserializable: true };
+    }
+    if (s === undefined) return undefined;
+    return s.length <= MAX_JSON
+      ? JSON.parse(s)
+      : { truncated: true, preview: s.slice(0, MAX_JSON - 100) };
+  }
+  function inIframe() {
+    try {
+      return !!w.parent && w.parent !== w;
+    } catch (_) {
+      return true;
+    }
+  }
+  function ancestors() {
+    var list = [],
+      cur = w;
+    for (var i = 0; i < 4; i++) {
+      var p;
+      try {
+        p = cur.parent;
+      } catch (_) {
+        break;
+      }
+      if (!p || p === cur) break;
+      list.push(p);
+      cur = p;
+    }
+    return list;
+  }
+  function allowed(origin) {
+    for (var i = 0; i < ALLOW.length; i++) if (ALLOW[i].test(origin)) return true;
+    return false;
+  }
+  function readManifest(m) {
+    if (m && typeof m === "object") return m;
+    var el = w.document && w.document.getElementById && w.document.getElementById("yk-manifest");
+    if (!el) return null;
+    try {
+      return JSON.parse(el.textContent);
+    } catch (_) {
+      return null;
+    }
+  }
+  function resolve(state) {
+    if (readyState) return;
+    readyState = state;
+    for (var i = 0; i < readyCbs.length; i++) {
+      try {
+        readyCbs[i](state);
+      } catch (_) {}
+    }
+    readyCbs = [];
+  }
+  function post(msg) {
+    msg.__yk = 1;
+    msg.v = 1;
+    msg.instanceId = instanceId;
+    try {
+      host.postMessage(msg, hostOrigin);
+    } catch (_) {}
+  }
+
+  function emit(name, fields) {
+    var ev = obj(fields);
+    ev.id = uuid();
+    ev.name = name;
+    ev.t = now();
+    if (mode === "pending") {
+      if (buffer.length < MAX_BUFFER) buffer.push(ev);
+      return;
+    }
+    if (mode !== "on") return;
+    outbox.push(ev);
+    if (outbox.length >= BATCH) flush();
+    else if (!flushTimer) flushTimer = w.setTimeout(flush, FLUSH_MS);
+  }
+  function flush() {
+    if (flushTimer) {
+      w.clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (mode !== "on") return;
+    while (outbox.length || adds.items.length || adds.sections.length) {
+      var msg = { type: "yk:events", events: outbox.splice(0, BATCH) };
+      if (adds.items.length || adds.sections.length) {
+        msg.manifestAdd = adds;
+        adds = { items: [], sections: [] };
+      }
+      post(msg);
+    }
+  }
+
+  function onMessage(e) {
+    var d = e && e.data;
+    if (!d || d.__yk !== 1 || d.type !== "yk:init" || d.instanceId !== instanceId) return;
+    if (mode !== "pending" || !allowed(e.origin) || ancestors().indexOf(e.source) < 0) return;
+    if (initTimer) {
+      w.clearTimeout(initTimer);
+      initTimer = null;
+    }
+    host = e.source;
+    hostOrigin = e.origin;
+    role = typeof d.role === "string" ? d.role : "guest";
+    locale = typeof d.locale === "string" ? d.locale : "vi";
+    var pending = buffer;
+    buffer = [];
+    if (d.tracking === true) {
+      mode = "on";
+      emit(E.start, {});
+      for (var i = 0; i < pending.length; i++) {
+        outbox.push(pending[i]);
+      }
+      flush();
+      for (var j = 0; j < pendingWork.length; j++) post(pendingWork[j]);
+      pendingWork = [];
+    } else {
+      pendingWork = [];
+      mode = "off";
+    }
+    resolve({ tracking: mode === "on", role: role, locale: locale });
+  }
+  function onActivity() {
+    if (mode !== "on" || (w.document && w.document.hidden)) return;
+    var t = now();
+    if (t - lastPing < PING_MS) return;
+    lastPing = t;
+    post({ type: "yk:activity" });
+  }
+
+  function drawing(src) {
+    var url =
+      typeof src === "string" ? src : src && src.toDataURL ? src.toDataURL("image/png") : null;
+    if (url && url.length > MAX_IMG && src && src.toDataURL) url = src.toDataURL("image/jpeg", 0.7);
+    return url && url.length <= MAX_IMG && /^data:image\/(png|jpeg);base64,/.test(url) ? url : null;
+  }
+
+  var YK = {
+    __sdk: true,
+    version: VERSION,
+    init: safe(function (m) {
+      if (mode !== "idle") return;
+      manifest = readManifest(m);
+      if (!inIframe()) {
+        mode = "off";
+        resolve({ tracking: false, role: "guest", locale: "vi" });
+        return;
+      }
+      mode = "pending";
+      w.addEventListener("message", onMessage);
+      var types = ["pointerdown", "keydown", "wheel", "touchstart"];
+      for (var i = 0; i < types.length; i++) w.addEventListener(types[i], onActivity, true);
+      w.addEventListener("pagehide", flush);
+      var parents = ancestors();
+      for (var j = 0; j < parents.length; j++) {
+        try {
+          parents[j].postMessage(
+            { __yk: 1, v: 1, type: "yk:hello", instanceId: instanceId, manifest: clip2(manifest) },
+            "*"
+          );
+        } catch (_) {}
+      }
+      initTimer = w.setTimeout(function () {
+        if (mode !== "pending") return;
+        mode = "off";
+        buffer = [];
+        pendingWork = [];
+        resolve({ tracking: false, role: "guest", locale: "vi" });
+      }, INIT_TIMEOUT_MS);
+    }),
+    onReady: safe(function (cb) {
+      if (typeof cb !== "function") return;
+      if (readyState) cb(readyState);
+      else readyCbs.push(cb);
+    }),
+    section: safe(function (id) {
+      emit(E.secView, { sectionId: str(id) });
+    }),
+    sectionDone: safe(function (id) {
+      emit(E.secDone, { sectionId: str(id) });
+    }),
+    itemShown: safe(function (id) {
+      if (id != null) shownAt[str(id)] = now();
+    }),
+    answer: safe(function (id, r) {
+      if (id == null) return;
+      id = str(id);
+      r = obj(r);
+      attempts[id] = (attempts[id] || 0) + 1;
+      var ev = {
+        itemId: id,
+        attempt: attempts[id],
+        round: round,
+        correct: r.correct === true || r.correct === false ? r.correct : null,
+        response: clip(r.response),
+      };
+      if (typeof r.score === "number") ev.score = r.score;
+      if (typeof r.maxScore === "number") ev.maxScore = r.maxScore;
+      if (typeof r.changes === "number") ev.data = { changes: r.changes };
+      if (shownAt[id]) ev.latencyMs = now() - shownAt[id];
+      emit(E.answer, ev);
+    }),
+    registerItem: safe(function (item) {
+      if (!item || item.id == null) return;
+      adds.items.push(clip(item));
+      if (mode === "on" && !flushTimer) flushTimer = w.setTimeout(flush, FLUSH_MS);
+    }),
+    registerSection: safe(function (s) {
+      if (!s || s.id == null) return;
+      adds.sections.push(clip(s));
+      if (mode === "on" && !flushTimer) flushTimer = w.setTimeout(flush, FLUSH_MS);
+    }),
+    assist: safe(function (kind, target) {
+      if (typeof kind !== "string") return;
+      var t = obj(target);
+      emit(E.assist, {
+        itemId: str(t.itemId),
+        sectionId: str(t.sectionId),
+        procId: str(t.procId),
+        data: { kind: kind },
+      });
+    }),
+    step: safe(function (procId, stepId, info) {
+      if (procId == null || stepId == null) return;
+      emit(E.step, {
+        procId: str(procId),
+        stepId: str(stepId),
+        round: round,
+        data: clip(obj(info)),
+      });
+    }),
+    interact: safe(function (verb, target, data) {
+      if (typeof verb !== "string") return;
+      emit(E.interact, {
+        data: clip({
+          verb: verb,
+          target: target == null ? undefined : String(target),
+          value: data,
+        }),
+      });
+    }),
+    media: safe(function (mediaId, state, info) {
+      if (mediaId == null || typeof state !== "string") return;
+      var d = { mediaId: String(mediaId), state: state };
+      if (info && typeof info.watchedPct === "number") d.watchedPct = info.watchedPct;
+      emit(E.media, { data: d });
+    }),
+    submitWork: safe(function (worksheetId, work) {
+      if (worksheetId == null) return;
+      work = obj(work);
+      var ev = {
+        id: uuid(),
+        name: E.work,
+        t: now(),
+        data: { worksheetId: str(worksheetId), fields: obj(work.fields) },
+      };
+      var drawings = [],
+        src = obj(work.drawings);
+      for (var k in src) {
+        if (!Object.prototype.hasOwnProperty.call(src, k) || drawings.length >= 4) continue;
+        var url = drawing(src[k]);
+        if (url) drawings.push({ fieldId: str(k), dataUrl: url });
+      }
+      var msg = { type: "yk:work", event: ev, drawings: drawings };
+      if (mode === "pending") {
+        // Phiếu nộp trước khi host trả lời: giữ lại (tối đa 4), gửi khi tracking bật.
+        if (pendingWork.length < 4) pendingWork.push(msg);
+      } else if (mode === "on") {
+        flush();
+        post(msg);
+      }
+    }),
+    restart: safe(function (scope) {
+      round++;
+      attempts = {};
+      emit(E.round, {
+        round: round,
+        data: { scope: typeof scope === "string" ? scope : "material" },
+      });
+    }),
+    complete: safe(function () {
+      emit(E.complete, { round: round });
+      flush();
+    }),
+    // Nhờ web gốc mở trình xem toàn màn hình (web gốc có phương án cho iPhone);
+    // mở độc lập thì dùng Fullscreen API của trình duyệt. Không hỗ trợ thì thôi.
+    fullscreen: safe(function () {
+      if (host) {
+        post({ type: "yk:fullscreen" });
+        return;
+      }
+      var el = w.document && w.document.documentElement;
+      if (!el) return;
+      var fn = el.requestFullscreen || el.webkitRequestFullscreen;
+      if (!fn) return;
+      var p = fn.call(el);
+      if (p && p.catch) p.catch(function () {});
+    }),
+  };
+
+  function clip2(m) {
+    try {
+      return m ? JSON.parse(JSON.stringify(m)) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  w.YK = YK;
+})(window);
+</script>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Sự truyền nhiệt – Luyện tập</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="preconnect" href="https://upload.wikimedia.org" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700;900&display=swap" rel="stylesheet">
+<script type="application/json" id="yk-manifest">
+{
+ "materialId": "khtn8-b28-s38",
+ "contentVersion": "2026-12-14.2",
+ "title": "Sự truyền nhiệt – Luyện tập theo dạng",
+ "sections": [
+  {
+   "id": "type01",
+   "title": "Xác định hình thức và chiều truyền nhiệt"
+  },
+  {
+   "id": "type02",
+   "title": "Giải thích hiện tượng truyền nhiệt trong thực tế"
+  },
+  {
+   "id": "type03",
+   "title": "Phân tích và dự đoán kết quả thí nghiệm"
+  },
+  {
+   "id": "type04",
+   "title": "Tính toán và phân tích số liệu về sự truyền nhiệt"
+  },
+  {
+   "id": "type05",
+   "title": "Lựa chọn vật liệu và giải pháp kiểm soát sự truyền nhiệt"
+  }
+ ],
+ "items": [
+  {
+   "id": "type01-q01",
+   "type": "mc",
+   "prompt": "Một đầu thanh đồng được nung nóng, sau một thời gian đầu còn lại cũng nóng lên. Hình thức truyền nhiệt chủ yếu là gì?",
+   "maxScore": 1,
+   "section": "type01",
+   "level": "nb",
+   "tags": [
+    "type01"
+   ],
+   "options": [
+    {
+     "id": "a",
+     "text": "Đối lưu."
+    },
+    {
+     "id": "b",
+     "text": "Dẫn nhiệt."
+    },
+    {
+     "id": "c",
+     "text": "Bức xạ nhiệt."
+    },
+    {
+     "id": "d",
+     "text": "Bay hơi."
+    }
+   ]
+  },
+  {
+   "id": "type01-q02",
+   "type": "mc",
+   "prompt": "Khi đặt một cốc nước lạnh vào chậu nước nóng, nhiệt được truyền theo chiều nào?",
+   "maxScore": 1,
+   "section": "type01",
+   "level": "nb",
+   "tags": [
+    "type01"
+   ],
+   "options": [
+    {
+     "id": "a",
+     "text": "Từ nước lạnh sang nước nóng.",
+     "misconception": "lanh-truyen-sang-nong"
+    },
+    {
+     "id": "b",
+     "text": "Theo cả hai chiều với lượng nhiệt bằng nhau.",
+     "misconception": "truyen-nhiet-hai-chieu-bang-nhau"
+    },
+    {
+     "id": "c",
+     "text": "Từ nước nóng sang nước lạnh."
+    },
+    {
+     "id": "d",
+     "text": "Không có sự truyền nhiệt."
+    }
+   ]
+  },
+  {
+   "id": "type01-q03",
+   "type": "mc",
+   "prompt": "Khi đun một nồi nước trên bếp, nhiệt truyền qua đáy nồi kim loại, truyền trong nước và truyền từ nguồn nóng bằng tia nhiệt đến người đứng gần lần lượt theo các hình thức nào?",
+   "maxScore": 1,
+   "section": "type01",
+   "level": "th",
+   "tags": [
+    "type01"
+   ],
+   "options": [
+    {
+     "id": "a",
+     "text": "Đối lưu – dẫn nhiệt – bức xạ nhiệt."
+    },
+    {
+     "id": "b",
+     "text": "Bức xạ nhiệt – đối lưu – dẫn nhiệt."
+    },
+    {
+     "id": "c",
+     "text": "Dẫn nhiệt – bức xạ nhiệt – đối lưu."
+    },
+    {
+     "id": "d",
+     "text": "Dẫn nhiệt – đối lưu – bức xạ nhiệt."
+    }
+   ]
+  },
+  {
+   "id": "type02-q01",
+   "type": "mc",
+   "prompt": "Vì sao khi chạm vào một thanh sắt và một thanh gỗ có cùng nhiệt độ thấp hơn nhiệt độ tay, ta thường cảm thấy thanh sắt lạnh hơn?",
+   "maxScore": 1,
+   "section": "type02",
+   "level": "th",
+   "tags": [
+    "type02"
+   ],
+   "options": [
+    {
+     "id": "a",
+     "text": "Sắt có nhiệt độ thấp hơn gỗ.",
+     "misconception": "cam-giac-lanh-la-nhiet-do-thap"
+    },
+    {
+     "id": "b",
+     "text": "Sắt dẫn nhiệt tốt hơn gỗ."
+    },
+    {
+     "id": "c",
+     "text": "Gỗ truyền nhiệt vào tay nhanh hơn.",
+     "misconception": "go-truyen-nhiet-vao-tay"
+    },
+    {
+     "id": "d",
+     "text": "Sắt không có khả năng hấp thụ nhiệt."
+    }
+   ]
+  },
+  {
+   "id": "type02-q02",
+   "type": "mc",
+   "prompt": "Vì sao thiết bị sưởi thường được đặt ở vị trí thấp trong phòng?",
+   "maxScore": 1,
+   "section": "type02",
+   "level": "th",
+   "tags": [
+    "type02"
+   ],
+   "options": [
+    {
+     "id": "a",
+     "text": "Không khí nóng có xu hướng chuyển động xuống dưới.",
+     "misconception": "khi-nong-di-xuong"
+    },
+    {
+     "id": "b",
+     "text": "Không khí lạnh luôn đứng yên."
+    },
+    {
+     "id": "c",
+     "text": "Không khí nóng đi lên, tạo thành dòng đối lưu."
+    },
+    {
+     "id": "d",
+     "text": "Để ngăn hoàn toàn bức xạ nhiệt."
+    }
+   ]
+  },
+  {
+   "id": "type02-q03",
+   "type": "mc",
+   "prompt": "Hai vật giống nhau về kích thước và chất liệu, một vật có bề mặt đen, một vật có bề mặt trắng, được chiếu sáng trong cùng điều kiện. Vì sao vật màu đen thường nóng lên nhanh hơn?",
+   "maxScore": 1,
+   "section": "type02",
+   "level": "th",
+   "tags": [
+    "type02"
+   ],
+   "options": [
+    {
+     "id": "a",
+     "text": "Bề mặt đen thường hấp thụ bức xạ nhiệt tốt hơn."
+    },
+    {
+     "id": "b",
+     "text": "Vật màu đen luôn dẫn nhiệt tốt hơn.",
+     "misconception": "mau-sac-quyet-dinh-dan-nhiet"
+    },
+    {
+     "id": "c",
+     "text": "Vật màu trắng không nhận năng lượng."
+    },
+    {
+     "id": "d",
+     "text": "Vật màu đen không tỏa nhiệt."
+    }
+   ]
+  },
+  {
+   "id": "type03-q01",
+   "type": "mc",
+   "prompt": "Các đinh ghim được gắn bằng những lượng sáp bằng nhau tại nhiều vị trí trên một thanh đồng. Khi nung nóng một đầu thanh, đinh nào thường rơi trước?",
+   "maxScore": 1,
+   "section": "type03",
+   "level": "vd",
+   "tags": [
+    "type03"
+   ],
+   "options": [
+    {
+     "id": "a",
+     "text": "Đinh xa nguồn nhiệt nhất."
+    },
+    {
+     "id": "b",
+     "text": "Tất cả rơi cùng lúc.",
+     "misconception": "ca-thanh-nong-dong-thoi"
+    },
+    {
+     "id": "c",
+     "text": "Đinh gần nguồn nhiệt nhất."
+    },
+    {
+     "id": "d",
+     "text": "Đinh ở chính giữa thanh."
+    }
+   ]
+  },
+  {
+   "id": "type03-q02",
+   "type": "mc",
+   "prompt": "Để quan sát rõ dòng đối lưu trong nước, nên bố trí nguồn nhiệt ở đâu?",
+   "maxScore": 1,
+   "section": "type03",
+   "level": "vd",
+   "tags": [
+    "type03"
+   ],
+   "options": [
+    {
+     "id": "a",
+     "text": "Phía dưới, lệch về một bên bình."
+    },
+    {
+     "id": "b",
+     "text": "Phía trên mặt nước.",
+     "misconception": "doi-luu-khi-dun-tu-tren"
+    },
+    {
+     "id": "c",
+     "text": "Ở ngoài bình và không làm nóng nước."
+    },
+    {
+     "id": "d",
+     "text": "Tại vị trí bất kỳ đều cho kết quả giống nhau."
+    }
+   ]
+  },
+  {
+   "id": "type03-q03",
+   "type": "mc",
+   "prompt": "Hai bình giống nhau, có bề mặt đen và sáng bóng, được đặt ở khoảng cách khác nhau so với nguồn nhiệt để so sánh khả năng hấp thụ bức xạ nhiệt. Cần điều chỉnh yếu tố nào trước tiên?",
+   "maxScore": 1,
+   "section": "type03",
+   "level": "vd",
+   "tags": [
+    "type03"
+   ],
+   "options": [
+    {
+     "id": "a",
+     "text": "Sơn hai bình cùng màu.",
+     "misconception": "nham-bien-thay-doi"
+    },
+    {
+     "id": "b",
+     "text": "Đặt hai bình cách nguồn nhiệt một khoảng bằng nhau."
+    },
+    {
+     "id": "c",
+     "text": "Thay đổi kích thước một bình."
+    },
+    {
+     "id": "d",
+     "text": "Tăng nhiệt độ ban đầu của một bình."
+    }
+   ]
+  },
+  {
+   "id": "type04-q01",
+   "type": "mc",
+   "prompt": "Một cốc nước giảm nhiệt độ từ 80 °C xuống 56 °C sau 12 phút. Độ giảm nhiệt độ là bao nhiêu?",
+   "maxScore": 1,
+   "section": "type04",
+   "level": "nb",
+   "tags": [
+    "type04"
+   ],
+   "options": [
+    {
+     "id": "a",
+     "text": "12 °C."
+    },
+    {
+     "id": "b",
+     "text": "24 °C."
+    },
+    {
+     "id": "c",
+     "text": "56 °C.",
+     "misconception": "nham-nhiet-do-sau-la-do-giam"
+    },
+    {
+     "id": "d",
+     "text": "136 °C.",
+     "misconception": "cong-thay-vi-tru"
+    }
+   ]
+  },
+  {
+   "id": "type04-q02",
+   "type": "mc",
+   "prompt": "Cốc nước giảm nhiệt độ từ 80 °C xuống 56 °C trong 12 phút. Tốc độ giảm nhiệt độ trung bình là bao nhiêu?",
+   "maxScore": 1,
+   "section": "type04",
+   "level": "th",
+   "tags": [
+    "type04"
+   ],
+   "options": [
+    {
+     "id": "a",
+     "text": "0,5 °C/phút.",
+     "misconception": "chia-nguoc-thoi-gian-cho-nhiet-do"
+    },
+    {
+     "id": "b",
+     "text": "12 °C/phút."
+    },
+    {
+     "id": "c",
+     "text": "24 °C/phút.",
+     "misconception": "nham-do-giam-voi-toc-do"
+    },
+    {
+     "id": "d",
+     "text": "2 °C/phút."
+    }
+   ]
+  },
+  {
+   "id": "type04-q03",
+   "type": "mc",
+   "prompt": "Ba cốc có cùng lượng nước, cùng nhiệt độ ban đầu 80 °C và được đặt trong cùng điều kiện môi trường. Sau 20 phút, cốc nào có khả năng giữ nhiệt tốt nhất trong phép khảo sát?",
+   "maxScore": 1,
+   "section": "type04",
+   "level": "vd",
+   "tags": [
+    "type04"
+   ],
+   "options": [
+    {
+     "id": "a",
+     "text": "Cốc A.",
+     "misconception": "chon-do-giam-lon-nhat"
+    },
+    {
+     "id": "b",
+     "text": "Cốc B."
+    },
+    {
+     "id": "c",
+     "text": "Cốc C."
+    },
+    {
+     "id": "d",
+     "text": "Cả ba như nhau."
+    }
+   ]
+  },
+  {
+   "id": "type05-q01",
+   "type": "mc",
+   "prompt": "Nên sử dụng vật liệu nào để làm cán của dụng cụ nấu ăn nhằm hạn chế truyền nhiệt đến tay?",
+   "maxScore": 1,
+   "section": "type05",
+   "level": "th",
+   "tags": [
+    "type05"
+   ],
+   "options": [
+    {
+     "id": "a",
+     "text": "Đồng.",
+     "misconception": "kim-loai-cach-nhiet"
+    },
+    {
+     "id": "b",
+     "text": "Nhôm.",
+     "misconception": "kim-loai-cach-nhiet"
+    },
+    {
+     "id": "c",
+     "text": "Thép.",
+     "misconception": "kim-loai-cach-nhiet"
+    },
+    {
+     "id": "d",
+     "text": "Gỗ."
+    }
+   ]
+  },
+  {
+   "id": "type05-q02",
+   "type": "mc",
+   "prompt": "Biện pháp nào phù hợp nhất để giảm dẫn nhiệt trực tiếp qua mái tôn vào nhà?",
+   "maxScore": 1,
+   "section": "type05",
+   "level": "vd",
+   "tags": [
+    "type05"
+   ],
+   "options": [
+    {
+     "id": "a",
+     "text": "Tăng số lượng đèn trong nhà."
+    },
+    {
+     "id": "b",
+     "text": "Bổ sung lớp vật liệu cách nhiệt dưới mái."
+    },
+    {
+     "id": "c",
+     "text": "Sử dụng rèm cửa màu tối."
+    },
+    {
+     "id": "d",
+     "text": "Đóng kín mọi cửa vào mọi thời điểm."
+    }
+   ]
+  },
+  {
+   "id": "type05-q03",
+   "type": "mc",
+   "prompt": "Cấu tạo nào của bình giữ nhiệt có thể đồng thời hạn chế dẫn nhiệt, đối lưu và bức xạ nhiệt?",
+   "maxScore": 1,
+   "section": "type05",
+   "level": "vd",
+   "tags": [
+    "type05"
+   ],
+   "options": [
+    {
+     "id": "a",
+     "text": "Hai lớp vỏ có khoảng chân không, bề mặt phản xạ nhiệt và nắp kín."
+    },
+    {
+     "id": "b",
+     "text": "Một lớp vỏ kim loại mỏng, không có nắp."
+    },
+    {
+     "id": "c",
+     "text": "Hai lớp kim loại tiếp xúc hoàn toàn với nhau.",
+     "misconception": "tiep-xuc-kim-loai-giu-nhiet"
+    },
+    {
+     "id": "d",
+     "text": "Vỏ thủy tinh trong suốt và nắp mở."
+    }
+   ]
+  }
+ ]
+}
+</script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html{font-size:16px}
+html,body{height:100%;overflow:hidden}
+body{background:#195658;font-family:Roboto,"Segoe UI",Arial,"Helvetica Neue",sans-serif;color:#10302d;display:flex;flex-direction:column;height:100vh;height:100dvh;-webkit-tap-highlight-color:transparent}
+button{font-family:inherit;cursor:pointer}
+button:focus-visible{outline:3px solid #e7ac4f;outline-offset:2px}
+
+/* Header – giữ nguyên từ mẫu 8. Luyện tập.html */
+.top{flex:0 0 72px;height:72px;background:#fff;border-bottom:1px solid #dbe8e5;display:flex;align-items:center;gap:16px;padding:0 20px}
+.logo{height:36px;display:block}
+.vsep{width:1px;height:36px;background:#dbe8e5}
+.ttl{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
+.chip-s{align-self:flex-start;background:#e6f0ee;color:#195658;font-size:12px;font-weight:700;padding:2px 10px;border-radius:999px;line-height:1.4}
+.ttl h1{font-size:20px;font-weight:700;color:#10302d;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fs{flex:0 0 42px;width:42px;height:42px;border-radius:10px;border:1px solid #dbe8e5;background:#fff;display:grid;place-items:center;color:#195658}
+.fs:hover{border-color:#2f827d}
+
+/* Khung chính */
+.main{flex:1;min-height:0;padding:clamp(8px,1.6vh,16px)}
+.frame{position:relative;height:100%;background:linear-gradient(180deg,#fff 0%,#fff 55%,#f1f9f7 100%);border-radius:24px;box-shadow:0 8px 30px rgba(0,0,0,.18);display:flex;flex-direction:column;padding:clamp(10px,1.8vh,18px) clamp(14px,2.2vw,30px);gap:clamp(8px,1.5vh,14px);min-height:0}
+
+/* Thông tin ngữ cảnh (không phải điều hướng) */
+.ctx{display:flex;align-items:center;gap:12px;flex:0 0 auto;min-width:0}
+.chip{flex:0 0 auto;background:#e6f0ee;color:#195658;font-size:13px;font-weight:700;letter-spacing:.08em;padding:6px 14px;border-radius:999px;white-space:nowrap}
+.chip.dark{background:#195658;color:#fff}
+.ctx-t{flex:1;min-width:0;font-size:15px;font-weight:700;color:#5f8b89;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* Sân khấu hai cột */
+.stage{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,var(--colL,46fr)) minmax(0,var(--colR,54fr));gap:clamp(12px,2vw,30px)}
+.stage.enter{animation:enter .3s ease both}
+@keyframes enter{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+.vis{position:relative;min-width:0;min-height:0;border-radius:20px;background:linear-gradient(160deg,#f6faf9,#eaf3f0);border:1px solid #e3ece9;overflow:hidden;display:flex}
+.vis.swap{animation:fadeIn .35s ease both}
+@keyframes fadeIn{from{opacity:.25}to{opacity:1}}
+.mbox{flex:1;min-width:0;min-height:0;display:flex;align-items:center;justify-content:center;padding:clamp(8px,1.4vw,16px);position:relative}
+.svgbox{padding:clamp(6px,1vw,12px)}
+.dg{width:100%;height:100%;display:block}
+.media{position:relative;border-radius:14px;overflow:hidden;background:#dfe9e6;box-shadow:0 6px 18px rgba(16,48,45,.14);flex:0 0 auto}
+.media img{display:block;width:100%;height:100%;object-fit:cover}
+.media.loading::before,.tile.loading::before{content:"";position:absolute;inset:0;background:linear-gradient(100deg,#e3ecea 30%,#f2f7f5 50%,#e3ecea 70%);background-size:200% 100%;animation:shim 1.2s linear infinite}
+.media.loading img,.tile.loading img{opacity:0}
+.media img,.tile img{transition:opacity .3s}
+@keyframes shim{to{background-position:-200% 0}}
+.media.fallback{background:#f6faf9;box-shadow:none}
+.chip-o{position:absolute;transform:translate(-50%,-50%);background:rgba(255,255,255,.94);color:#10302d;font-size:clamp(11px,.85vw,15px);font-weight:700;padding:.32em .8em;border-radius:999px;box-shadow:0 3px 10px rgba(0,0,0,.18);white-space:nowrap;display:flex;align-items:center;gap:.45em;z-index:2}
+.chip-o.hot{background:#fff1ea;color:#a8401a}
+.chip-o .d,.mt .d{width:.75em;height:.75em;border-radius:50%;display:inline-block;flex:0 0 auto}
+.d.cond{background:#e0612b}.d.conv{background:#2f7fc9}.d.rad{background:#e0a21b}
+.ring-o{position:absolute;border:3px solid #e7ac4f;border-radius:50%;box-shadow:0 0 0 4px rgba(231,172,79,.25);transform:translate(-50%,-50%) rotate(-4deg);z-index:1}
+.vstack{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column}
+.vstack .mbox{flex:1.15 1 0;padding-bottom:6px}
+.scard{flex:1 1 0;min-height:0;margin:0 clamp(8px,1.4vw,16px) clamp(8px,1.4vw,16px);background:#fff;border-radius:14px;box-shadow:0 4px 14px rgba(16,48,45,.1);display:flex;padding:6px}
+html[data-fit="portrait"] .vstack,html[data-fit="short"] .vstack{flex-direction:row}
+html[data-fit="portrait"] .scard,html[data-fit="short"] .scard{margin:8px 8px 8px 0}
+.collage{flex:1;display:grid;gap:10px;padding:10px;min-height:0}
+.collage.n2{grid-template-rows:1fr 1fr}
+.collage.n3{grid-template-columns:1fr 1fr;grid-template-rows:1.15fr 1fr}
+.collage.n3 .tile:first-child{grid-column:1/3}
+.tile{position:relative;border-radius:14px;overflow:hidden;background:#dfe9e6;min-height:0}
+.tile img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.tile figcaption{position:absolute;left:10px;bottom:10px;background:rgba(255,255,255,.94);color:#10302d;font-size:clamp(11px,.85vw,15px);font-weight:700;padding:.3em .8em;border-radius:999px;box-shadow:0 2px 8px rgba(0,0,0,.15);max-width:calc(100% - 20px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tile.fallback{background:#f6faf9}
+.tile .dg{position:absolute;inset:0}
+
+/* SVG */
+.dg text{font-family:Roboto,Arial,sans-serif;font-size:17px;font-weight:500;fill:#173c3b}
+.dg .lb-s{font-size:15px;fill:#5f8b89}
+.dg .lb-b{font-weight:700}
+.dg .lb-w{fill:#fff;font-weight:700}
+.tg rect{fill:#fff;stroke:#c9dbd6;stroke-width:1.5}
+.tg text{font-size:16px;font-weight:700;fill:#10302d}
+.tg.hot rect{fill:#fff1ea;stroke:#f2b69a}.tg.hot text{fill:#a8401a}
+.tg.cold rect{fill:#eaf4fc;stroke:#a9cbe9}.tg.cold text{fill:#1f5f99}
+.tg.ink rect{fill:#195658;stroke:none}.tg.ink text{fill:#fff}
+.bd circle{fill:#195658}.bd text{fill:#fff;font-weight:800;font-size:16px}
+.bd.soft circle{fill:#e6f0ee;stroke:#9fc0ba}.bd.soft text{fill:#195658}
+.ar{fill:none;stroke-width:4;stroke-linecap:round;stroke-linejoin:round}
+.ar.hot{stroke:#e0612b}.ar.cold{stroke:#2f7fc9}.ar.ink{stroke:#195658}.ar.pur{stroke:#7b3fa0}
+.ar.thin{stroke-width:2.5;opacity:.75}
+.ld{stroke:#5f8b89;stroke-width:1.5;fill:none}
+.steam{fill:none;stroke:#b7c8cc;stroke-width:3;stroke-linecap:round;opacity:.75}
+.dg .rv{animation:rvIn .55s ease both}
+@keyframes rvIn{from{opacity:0}to{opacity:1}}
+.dg .fall{animation:fall .9s .25s cubic-bezier(.55,0,1,.6) forwards;transform-box:fill-box;transform-origin:50% 0}
+@keyframes fall{to{transform:translate(-14px,146px) rotate(78deg)}}
+.chart .pt{cursor:pointer}
+.chart .hit{fill:transparent;cursor:pointer}
+
+/* Biểu đồ + bảng số liệu */
+.chartbox{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;gap:8px;padding:clamp(8px,1.2vw,14px)}
+.dt{border-collapse:separate;border-spacing:0;width:100%;font-size:clamp(12px,.95vw,16px);background:#fff;border:1px solid #dbe8e5;border-radius:12px;overflow:hidden;flex:0 0 auto}
+.dt th,.dt td{padding:.32em .5em;text-align:center;border-top:1px solid #e6eeec;font-variant-numeric:tabular-nums}
+.dt tr:first-child th,.dt tr:first-child td{border-top:0;background:#f4f8f3;font-weight:700}
+.dt th{text-align:left;font-weight:700;white-space:nowrap}
+.dt .hl{background:#fff6d6!important;font-weight:800}
+.sw{display:inline-block;width:14px;height:4px;border-radius:2px;margin-right:6px;vertical-align:middle}
+.chwrap{position:relative;flex:1;min-height:0}
+.chwrap .dg{position:absolute;inset:0}
+.tip{position:absolute;transform:translate(-50%,-120%);background:#10302d;color:#fff;font-size:13px;font-weight:700;padding:5px 10px;border-radius:8px;white-space:nowrap;pointer-events:none;z-index:4}
+.note{font-size:clamp(11px,.85vw,14px);color:#5f8b89;flex:0 0 auto;font-style:italic}
+
+/* Cột nội dung */
+.pane{min-width:0;min-height:0;display:flex;flex-direction:column;gap:.7em;overflow-x:hidden;overflow-y:auto;scrollbar-width:thin;scrollbar-color:#9fb3b0 transparent;font-size:calc(var(--fs,1) * clamp(15px, .62rem + .62vw, 22px));padding-right:2px}
+.pane::-webkit-scrollbar{width:6px}.pane::-webkit-scrollbar-thumb{background:#9fb3b0;border-radius:6px}
+.pane.mid{justify-content:center}
+.kick{font-size:.7em;font-weight:700;letter-spacing:.12em;color:#5f8b89}
+.gt{font-size:1.55em;line-height:1.2;font-weight:800;color:#10302d}
+.lead{font-size:.95em;line-height:1.45;color:#3d6461}
+.steps{list-style:none;display:flex;flex-direction:column;gap:.5em}
+.steps li{display:flex;align-items:flex-start;gap:.7em;padding:.55em .9em;background:#f6faf9;border:1px solid #e3ece9;border-radius:14px;line-height:1.4}
+.steps .n{flex:0 0 auto;width:1.75em;height:1.75em;border-radius:50%;background:#195658;color:#fff;font-weight:800;display:grid;place-items:center;font-size:.9em;margin-top:.05em}
+.steps b{color:#195658}
+.mt{border-collapse:separate;border-spacing:0;width:100%;font-size:.86em;border:1px solid #dbe8e5;border-radius:12px;overflow:hidden;line-height:1.35}
+.mt th,.mt td{padding:.42em .7em;text-align:left;vertical-align:top;border-top:1px solid #e6eeec}
+.mt tr:first-child th{border-top:0;background:#e6f0ee;color:#195658;font-size:.85em;letter-spacing:.05em}
+.mt td:first-child{font-weight:700;white-space:nowrap}
+.mt td+td,.mt th+th{border-left:1px solid #e6eeec}
+.flow{display:flex;align-items:stretch;gap:.4em}
+.flow .fc{flex:1;background:#fff;border:1.5px solid #dbe8e5;border-radius:12px;padding:.5em .6em;text-align:center;font-size:.82em;line-height:1.3}
+.flow .fc b{display:block;color:#195658;font-size:1.05em;margin-bottom:.15em}
+.flow .fa{align-self:center;color:#e7ac4f;font-weight:900;font-size:1.2em}
+.box{background:#fff;border:1.5px solid #dbe8e5;border-radius:14px;padding:.6em .9em;font-size:.9em;line-height:1.45}
+.box .fm{font-size:1.12em;font-weight:800;color:#10302d;padding:.15em 0}
+.box .fm small{font-weight:500;color:#5f8b89;font-size:.78em}
+.box .lg{color:#5f8b89;font-size:.9em}
+.side-note{font-size:.76em;color:#5f8b89;font-style:italic}
+.fair{display:flex;gap:.5em;font-size:.84em}
+.fair div{flex:1;border-radius:12px;padding:.45em .7em;line-height:1.35}
+.fair .c1{background:#fff6e5;border:1px solid #f1d7a2}.fair .c2{background:#e6f0ee;border:1px solid #c9dcd8}
+.fair b{display:block;font-size:.9em;letter-spacing:.04em}
+
+.q{font-weight:800;color:#10302d;font-size:1.3em;line-height:1.3}
+.hint{font-size:.8em;color:#5f8b89;margin-top:-.25em}
+.answers{display:flex;flex-direction:column;gap:.5em}
+.pane.two .answers{display:grid;grid-template-columns:1fr 1fr}
+.ans{width:100%;min-height:2.9em;display:flex;align-items:center;gap:.8em;text-align:left;background:#fff;border:1.5px solid #dbe8e5;border-radius:16px;padding:.4em .9em .4em .5em;transition:border-color .15s,transform .15s,background .15s;color:#10302d;font-size:1em}
+.ans:hover{border-color:#2f827d;transform:translateY(-1px)}
+.lt{flex:0 0 auto;width:1.9em;height:1.9em;border-radius:50%;background:#eef3f2;color:#173c3b;font-weight:900;font-size:.95em;display:grid;place-items:center;transition:background .15s,color .15s}
+.tx{font-weight:500;line-height:1.3}
+.ans.sel{border-color:#195658;background:#e6f0ee;box-shadow:inset 0 0 0 1px #195658}
+.ans.sel .lt{background:#195658;color:#fff}
+.locked .ans{cursor:default}
+.locked .ans:hover{transform:none;border-color:#dbe8e5}
+.ans.ok,.locked .ans.ok:hover{background:#e6f5ec;border-color:#2e9d5b;box-shadow:none}
+.ans.ok .lt{background:#2e9d5b;color:#fff}
+.ans.bad,.locked .ans.bad:hover{background:#fdecea;border-color:#d9534f;box-shadow:none}
+.ans.bad .lt{background:#d9534f;color:#fff}
+.locked .ans.dim{opacity:.62}
+.ans.shake{animation:shake .3s}
+@keyframes shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-7px)}50%{transform:translateX(7px)}75%{transform:translateX(-4px)}}
+.fb{border-radius:14px;padding:.6em .9em;font-size:.88em;line-height:1.45;display:none}
+.fb.show{display:block;animation:up .25s}
+.fb.good{background:#e6f5ec;color:#185f37;border:1px solid #bfe2cc}
+.fb.wrong{background:#fff4e0;color:#7a4a05;border:1px solid #f1d7a2}
+.fb .fh{font-weight:800;font-size:1.05em;margin-bottom:.2em}
+.fb.good .fh{color:#1f7a45}.fb.wrong .fh{color:#9a5b00}
+.fb .calc{font-weight:700;font-variant-numeric:tabular-nums;margin:.15em 0;padding-left:.7em;border-left:3px solid currentColor}
+.fb .lk{display:inline-block;margin-top:.35em;font-size:.86em;font-weight:700;background:rgba(255,255,255,.75);color:#195658;border-radius:999px;padding:.15em .7em}
+@keyframes up{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}
+
+/* Chân trang điều hướng */
+.foot{flex:0 0 auto;display:flex;align-items:center;gap:12px;min-height:52px}
+.kb{flex:1;font-size:13px;color:#8aa6a3;text-align:center}
+.kb kbd{font-family:inherit;font-weight:700;background:#eef3f2;border:1px solid #dbe8e5;border-bottom-width:2px;border-radius:5px;padding:0 5px;color:#5f8b89}
+.next{flex:0 0 auto;height:56px;padding:0 30px;border:0;border-radius:999px;background:#195658;color:#fff;font-size:17px;font-weight:700;letter-spacing:.02em;box-shadow:0 6px 16px rgba(25,86,88,.35);transition:background .15s,opacity .15s}
+.next:hover:not(:disabled){background:#1d6a6c}
+.next:disabled{opacity:.38;cursor:default;box-shadow:none}
+.next.pulse{animation:up .25s}
+.ghost{flex:0 0 auto;height:52px;padding:0 22px;border:1.5px solid #b9cfca;border-radius:999px;background:#fff;color:#195658;font-size:16px;font-weight:700;transition:border-color .15s,background .15s}
+.ghost:hover:not(:disabled){border-color:#2f827d;background:#f4f8f7}
+.ghost:disabled{opacity:.4;cursor:default}
+.ghost.sm{height:44px;font-size:14px;padding:0 16px;border-color:#dbe8e5;color:#5f8b89}
+.spacer{flex:1}
+
+/* Tổng kết – kế thừa ring/num/msg/chips/again của mẫu */
+.rcard{min-width:0;min-height:0;border-radius:20px;background:linear-gradient(160deg,#f6faf9,#eaf3f0);border:1px solid #e3ece9;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:clamp(6px,1.4vh,14px);padding:clamp(10px,2vh,24px);text-align:center;overflow:hidden}
+.ring{position:relative;width:min(220px,30vh,70%);aspect-ratio:1;min-width:110px}
+.ring svg{width:100%;height:100%;transform:rotate(-90deg)}
+.ring .num{position:absolute;inset:0;display:grid;place-items:center;align-content:center;font-size:clamp(30px,4.2vw,54px);font-weight:900;color:#10302d;line-height:1}
+.ring .num small{display:block;font-size:.3em;font-weight:700;color:#5f8b89;margin-top:.3em;letter-spacing:.06em}
+.chips{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.chips span{background:#e6f0ee;color:#195658;font-weight:700;padding:6px 14px;border-radius:999px;font-size:clamp(13px,1.1vw,17px)}
+.chips span.ok{background:#e6f5ec;color:#1f7a45}.chips span.bad{background:#fdecea;color:#b23b37}
+.msg{font-size:clamp(15px,1.45vw,22px);font-weight:700;color:#10302d;line-height:1.35;max-width:30em}
+.rpane{justify-content:center}
+.rh3{font-size:.72em;font-weight:700;letter-spacing:.12em;color:#5f8b89}
+.rrow{display:flex;align-items:center;gap:.8em;padding:.55em .9em;background:#fff;border:1px solid #dbe8e5;border-radius:14px}
+.rrow .rn{flex:0 0 auto;font-weight:900;color:#195658;font-size:.85em;letter-spacing:.04em;min-width:4.6em}
+.rrow .rt{flex:1;min-width:0;font-weight:600;font-size:.88em;line-height:1.3}
+.rrow .dots{display:flex;gap:.3em;flex:0 0 auto}
+.rrow .dots i{width:1.15em;height:1.15em;border-radius:50%;display:grid;place-items:center;font-style:normal;font-size:.7em;font-weight:900;color:#fff}
+.dots .y{background:#2e9d5b}.dots .x{background:#d9534f}
+.rrow .rs{flex:0 0 auto;font-weight:900;font-size:1em;min-width:2.4em;text-align:right;font-variant-numeric:tabular-nums}
+.rtip{font-size:.8em;color:#5f8b89;line-height:1.4}
+.again{height:56px;padding:0 28px;border:0;border-radius:999px;background:#195658;color:#fff;font-size:17px;font-weight:700;box-shadow:0 6px 16px rgba(25,86,88,.35)}
+.again:hover{background:#1d6a6c}
+
+/* Hộp thoại nguồn ảnh */
+.dlg{position:fixed;inset:0;background:rgba(9,35,34,.55);display:grid;place-items:center;z-index:20;padding:16px}
+.dlg[hidden]{display:none}
+.dlg-c{background:#fff;border-radius:20px;max-width:760px;width:100%;max-height:calc(100% - 16px);display:flex;flex-direction:column;box-shadow:0 20px 50px rgba(0,0,0,.3)}
+.dlg-h{display:flex;align-items:center;justify-content:space-between;padding:14px 20px;border-bottom:1px solid #dbe8e5}
+.dlg-h h2{font-size:18px}
+.dlg-b{overflow:auto;padding:12px 20px 18px;font-size:14px;line-height:1.5;color:#173c3b}
+.dlg-b li{margin:0 0 10px 18px}
+.dlg-b a{color:#195658;font-weight:700}
+.dlg-b p{margin:8px 0;color:#5f8b89}
+.x{width:40px;height:40px;border-radius:10px;border:1px solid #dbe8e5;background:#fff;font-size:20px;color:#195658}
+
+/* Màn bìa khung rất nhỏ */
+#cover{display:none;position:fixed;inset:0;z-index:30;background:linear-gradient(145deg,#103b39,#195658);color:#fff;align-items:center;gap:12px;padding:10px 14px}
+html[data-fit="tiny"]:not(.cover-off) #cover{display:flex}
+#cover .cv-t{flex:1;min-width:0}
+#cover .cv-k{font-size:11px;letter-spacing:.1em;color:#bfe0da;font-weight:700}
+#cover h2{font-size:18px;line-height:1.2;margin:4px 0 10px}
+#cover .cv-b{display:flex;flex-direction:column;gap:8px}
+#cover button{height:44px;border-radius:999px;border:0;font-weight:700;font-size:14px;padding:0 14px}
+#cover .b1{background:#fff;color:#195658}#cover .b2{background:transparent;color:#fff;border:1.5px solid rgba(255,255,255,.6)}
+
+/* Chế độ khung */
+@media (pointer:coarse){.ans{min-height:48px}.ghost,.next{min-height:48px}}
+html[data-fit="large"]{font-size:20px}
+html[data-fit="large"] .pane{font-size:calc(var(--fs,1) * clamp(18px, .5vw + 13px, 26px))}
+html[data-fit="large"] .chip{font-size:15px}
+html[data-fit="large"] .ctx-t{font-size:18px}
+html[data-fit="large"] .next,html[data-fit="large"] .again{height:62px;font-size:20px;padding:0 36px}
+html[data-fit="large"] .ghost{height:58px;font-size:18px}
+html[data-fit="large"] .dg text{font-size:18px}
+html[data-fit="short"],html[data-fit="tiny"]{font-size:14px}
+html[data-fit="short"] .top{flex-basis:44px;height:44px;padding:0 12px;gap:10px}
+html[data-fit="short"] .logo{height:24px!important}
+html[data-fit="short"] .ctx-t,html[data-fit="short"] .hint,html[data-fit="short"] .kick,html[data-fit="short"] .cap{display:none}
+html[data-fit="short"] .vsep,html[data-fit="short"] .chip-s{display:none}
+html[data-fit="short"] .ttl h1{font-size:16px}
+html[data-fit="short"] .fs{flex-basis:38px;width:38px;height:38px}
+html[data-fit="short"] .main{padding:6px}
+html[data-fit="short"] .frame{padding:8px 12px;gap:7px;border-radius:16px}
+html[data-fit="short"] .chip{font-size:11px;padding:4px 10px}
+html[data-fit="short"] .ctx-t{font-size:13px}
+html[data-fit="short"] .pane{font-size:calc(var(--fs,1) * 14.5px)}
+html[data-fit="short"] .next,html[data-fit="short"] .again{height:44px;font-size:14px;padding:0 18px}
+html[data-fit="short"] .ghost{height:42px;font-size:14px;padding:0 14px}
+html[data-fit="short"] .foot{min-height:44px;gap:8px}
+html[data-fit="short"] .kb{visibility:hidden}
+html[data-fit="short"] .stage{gap:10px}
+html[data-fit="short"] .vis,html[data-fit="short"] .rcard{border-radius:14px}
+html[data-fit="short"] .ring{width:min(130px,34vh)}
+html[data-fit="portrait"] .stage{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(120px,var(--rowV,32%)) minmax(0,1fr);gap:10px}
+html[data-fit="portrait"] .kb{display:none}
+html[data-fit="portrait"] .chip-s{white-space:nowrap}
+html[data-fit="portrait"] .pane{font-size:calc(var(--fs,1) * 15px)}
+html[data-fit="portrait"] .foot .next,html[data-fit="portrait"] .foot .again{flex:1;padding:0 14px;font-size:15px}
+html[data-fit="portrait"] .ghost{padding:0 14px;font-size:14px}
+html[data-fit="portrait"] .ctx-t{display:none}
+html[data-fit="portrait"] .ctx{justify-content:space-between}
+html[data-fit="portrait"] .ring{width:min(150px,22vh)}
+html[data-fit="tiny"] .top{display:none}
+html[data-fit="tiny"] .main{padding:4px}
+html[data-fit="tiny"] .frame{padding:6px 8px;gap:5px;border-radius:12px}
+html[data-fit="tiny"] .stage{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
+html[data-fit="tiny"] .vis,html[data-fit="tiny"] .rcard{display:none}
+html[data-fit="tiny"] .pane{font-size:calc(var(--fs,1) * 14px)}
+html[data-fit="tiny"] .ctx-t,html[data-fit="tiny"] .kb{display:none}
+html[data-fit="tiny"] .chip{font-size:11px;padding:3px 9px}
+html[data-fit="tiny"] .next,html[data-fit="tiny"] .again,html[data-fit="tiny"] .ghost{height:38px;font-size:13px;padding:0 12px}
+html[data-fit="tiny"] .foot{min-height:38px;gap:6px}
+
+/* Khung thấp (vd. khung nhúng laptop ≈ 882×555): gọn phần khung, ưu tiên chỗ cho nội dung */
+@media (max-height:640px) and (min-height:480px){
+ .top{flex-basis:56px;height:56px;gap:12px}
+ .logo{height:30px!important}
+ .vsep{height:30px}
+ .ttl{gap:2px}.ttl h1{font-size:17px}
+ .fs{flex-basis:38px;width:38px;height:38px}
+ .main{padding:6px}
+ .frame{padding:8px 14px 10px;gap:7px;border-radius:18px}
+ .chip{font-size:11px;padding:4px 10px}.ctx-t{font-size:13px}
+ .stage{gap:12px}
+ .next,.again{height:46px;font-size:15px;padding:0 20px}
+ .ghost{height:44px;font-size:14px;padding:0 16px}
+ .foot{min-height:46px}
+ .kb{font-size:12px}
+ .pane{gap:.5em}.steps{gap:.35em}.steps li{padding:.38em .7em}
+ .vis,.rcard{border-radius:14px}
+}
+@media (max-width:760px){
+ .top{padding:0 12px;gap:10px}.vsep{display:none}.ttl h1{font-size:15px}.logo{height:30px}
+}
+@media (prefers-reduced-motion:reduce){
+ .stage.enter,.vis.swap,.dg .rv,.fb.show,.ans.shake,.next.pulse{animation:none}
+ .dg .fall{animation:none;transform:translate(-14px,146px) rotate(78deg)}
+ .ans,.lt{transition:none}
+}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<linearGradient id="gMetal" x1="0" x2="1"><stop offset="0" stop-color="#6f8790"/><stop offset=".45" stop-color="#eef4f6"/><stop offset="1" stop-color="#8ea2aa"/></linearGradient>
+<linearGradient id="gMetalV" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f1f5f6"/><stop offset=".5" stop-color="#bac7cc"/><stop offset="1" stop-color="#7d9098"/></linearGradient>
+<linearGradient id="gCopper" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f6c3a0"/><stop offset=".45" stop-color="#d07a45"/><stop offset="1" stop-color="#8e4521"/></linearGradient>
+<linearGradient id="gWood" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d9a771"/><stop offset="1" stop-color="#ad7743"/></linearGradient>
+<linearGradient id="gWater" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d8f1fa"/><stop offset="1" stop-color="#8fcbe6"/></linearGradient>
+<linearGradient id="gCold" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e3f5ff"/><stop offset="1" stop-color="#7fbfe8"/></linearGradient>
+<linearGradient id="gHot" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe1cf"/><stop offset="1" stop-color="#f19e74"/></linearGradient>
+<linearGradient id="gTea" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e7b07c"/><stop offset="1" stop-color="#b8743f"/></linearGradient>
+<linearGradient id="gFlame" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#e8572a"/><stop offset=".55" stop-color="#ffab3d"/><stop offset="1" stop-color="#ffe08a"/></linearGradient>
+<linearGradient id="gGlass" x1="0" x2="1"><stop offset="0" stop-color="#ffffff" stop-opacity=".85"/><stop offset=".5" stop-color="#e3f1f6" stop-opacity=".4"/><stop offset="1" stop-color="#ffffff" stop-opacity=".8"/></linearGradient>
+<linearGradient id="gBlack" x1="0" x2="1"><stop offset="0" stop-color="#22272b"/><stop offset=".4" stop-color="#4d565d"/><stop offset="1" stop-color="#1c2023"/></linearGradient>
+<linearGradient id="gShiny" x1="0" x2="1"><stop offset="0" stop-color="#b3c0c6"/><stop offset=".33" stop-color="#ffffff"/><stop offset=".6" stop-color="#cdd7db"/><stop offset="1" stop-color="#eef3f5"/></linearGradient>
+<linearGradient id="gSilver" x1="0" x2="1"><stop offset="0" stop-color="#c9d3d7"/><stop offset=".3" stop-color="#ffffff"/><stop offset=".55" stop-color="#d7dfe2"/><stop offset="1" stop-color="#f4f7f8"/></linearGradient>
+<linearGradient id="gRodHeat" x1="0" x2="1"><stop offset="0" stop-color="#ff4d1a" stop-opacity=".9"/><stop offset=".45" stop-color="#ff9a3c" stop-opacity=".45"/><stop offset="1" stop-color="#ff9a3c" stop-opacity="0"/></linearGradient>
+<linearGradient id="gRoof" x1="0" x2="1"><stop offset="0" stop-color="#9fb0b6"/><stop offset=".5" stop-color="#dfe7ea"/><stop offset="1" stop-color="#9fb0b6"/></linearGradient>
+<radialGradient id="gGlow"><stop offset="0" stop-color="#ffd36b" stop-opacity=".8"/><stop offset="1" stop-color="#ffd36b" stop-opacity="0"/></radialGradient>
+<radialGradient id="gBulb" cx=".4" cy=".35"><stop offset="0" stop-color="#fffbe6"/><stop offset=".6" stop-color="#ffd56a"/><stop offset="1" stop-color="#f29b2e"/></radialGradient>
+<pattern id="pDots" width="9" height="9" patternUnits="userSpaceOnUse"><circle cx="2.5" cy="2.5" r="1.2" fill="#a9bcc0"/></pattern>
+<pattern id="pWool" width="14" height="10" patternUnits="userSpaceOnUse"><path d="M0 5 q3.5 -5 7 0 t7 0" fill="none" stroke="#e7c56a" stroke-width="2"/></pattern>
+<filter id="fSh" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#0b2e2c" flood-opacity=".18"/></filter>
+<marker id="mHot" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#e0612b"/></marker>
+<marker id="mCold" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#2f7fc9"/></marker>
+<marker id="mInk" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#195658"/></marker>
+<marker id="mPur" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#7b3fa0"/></marker>
+</defs></svg>
+
+<header class="top">
+ <img class="logo" style="height:36px" alt="YooBook" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAaMAAABPCAYAAABGZKq5AAAPSUlEQVR42u1dabBUxRX+Zp6IW4FgFDUgxH1L3MUlaMTSZ6qC0Vg+lEWgJHGNgTzigiIKYkhExKiooIgbGrRwrRKjJrhbIkZNiaIxaiIRiQF3XxSZ/Jg7Or6amXtP733n+6qm3ry53adPd5/ur7tv9+nCFm3HgSAIgiB8osgiIAiCIGIio1MBlDJ82nNYThMy5n0wTYogCMI8GY2v6mivyihzWlWcSyIum7lV+ZiUMc7tVXG4/kkQBKFJRrOSDnWKpvxxiZz5EZXJ4kTnEZpybkvknEMzIwiCaIxCjQ0MJZvpBVwW3QF80KR5JwiCCGZmdKllIkLAs6RllomokvdTaXIEQRCNZ0Yl12kHUgbNmm+CIIggZ0b75pwESEQEQRARkNFiAD9qIkIiEREEQQRIRgDwaJMQEomIIAgiYDKqENIROSYH10TUjWZGEAQhJyMAeBDAqBwSkg8i+phmRhAEoUZGQNkDwc9zREiuiag7iYggCEKfjADgOgAn5oCQXBPRJgA+onkRBEGYISMAmAPgpIgJyTUR9QGwiqZFEARhloyAsq8610t2HRES0SAA79CsCIIg7JARUF6yczlD6qpJSK6J6EgA99OkCIIg7JJRZYbkmpA+iYCIjgZwH82JIAjCDRn5IKQNAXwWMBEdA+BumhJBEIRbMqoQkksP1Osj26YA10Q0HMACmhFBEIQfMgKAqwH80qGuPQA8HBARjQVwC02IIIjA8Si+uYE67bNHjGQEAFcCmOpQ30MBLAyAiMYBmEEbJwgiAnwqCPtFrGQElK/VnuZQ51YAD3is2N+gfBFhGkoKn7ct666iE+EWJc+fYayC3EHSzxdiUDKtg57uUO8j8O0lsvUdEtE0i5W6leVOTorr2Y6bDjdXEdPmLI5cQNIXtcRORgDQ7piQhqK8kw0on0d6KSAick0aaRipGG8023FT413OjpuOjKKYvmUlpBkO9b+z6vtuARKRqhF0Naz/DQpxdmQbJqoGSBNZDE2BYp4SHgvgMccNpYJNLcg/S3NGdKNCnA6D+j+hGG8Z2yVRhQsArGYxELGx4MEAnnOYj8nJ3/cNyx0P4PeaMkYqxjN1n9SBeZ3WE86xMYA3WAzRoSUGJW1OyfYB8IKjfJxX9b23QSL6rSFZWyvEmWN41pgV7GyINFtuZTGQuGIiI6B8gOpFR3mpEMdyA7IuMkhEAPCmYrxHPNjEtmyPRAoWsgiI2MgIAHaH/Z1uAHB21fdnNORcA2CCBf1Ulr4GOp4VncgmQWTErSwCckIoCUsORu4Gt/f87K8Y7zoAp1jU63VHpHKkon5z2BaJjBjCIiDB+FZyYY0OMgsp9YH93Tg61zhcB/sXCG7vqF7vcTRzI/yjoPE5mMVHxDgzaksIpzVlFN/IeWhPAB9YzM9PAiaiClTcrUhmR/PZnoiMeEyTlPZjEUaBXO2mKwH4Y8awQ5PwO9V53sMyIVWwXNAgXV6prrrWflDGcMdyVkQokNIuCvGOZdERrshIx1nm0gZxXRDSvAxhXoOfpQqVzv9RwzMoFzOprhETXQvMe8IIGUsV4vjwXVeMvF5C1z24Zbq/wpxPqhKAFXUI6WPLo71G+DuAHSIz5NkWZA42IGMaanuA7gCwtsbva6G3U9Ak9kwGRp11XJPoXytfc3NKSNLZ0WcWdekHYGWNsv+qQb3MC6gsr23QJmr9/jmAQwIY/AZzzujypGB2N5xOr0TulZ1+7wbZXRsSNDq8+SaA7Twbq8qMYbThWdE+GvoPqWpI7Qp5fwR+r6mopL0EQHdh3BFV8c9v4tnRPRZ0WJ2U65uQu/c6vqpepnkov1Oq0v+FMO56AP6MeK9uuQua19N0JqMzLCt8Wo3fNnJcaP+AmkcEG7haIc4nNX47QDF9FZdNeyeGZPKcicsGaDqtCxN5Z6D5cL+FetnYkLz2RN4kB+XQmqQ1M9I2oTtIHgXgKN10ijUC2Frjb/T+wEaafWr89imAbQJqzKcqxNmwxm9POjK6EoDFlolitiXZR1tu3Jcj/usWjvCQ5gDL5TbBsvwS7HqkKAG4OGCb2Q/y84k1+55ig8CmfLxdlMjrfJ3t3E5GYpqQOjsIXeNhFqZKmlkMtAKV0dhyzTRtYrSFtFYCWOBw5rVlpGQkuUH5UgPpvQh3Hv5LAHa2INMFztFMq8VSWAB42tQguJjSYRU0jO7zJH4t1zqTUV53B4B7q35/3mAFHl/1fS2ALoF2AKqeKdZJ/qp4jOgdaKOzkWYJdq4WSSP7gYgL0pf/4wzUyw8c5/FlfNupsirWjbxN+NKn4YSjmNHoCkmHLkl0gzrPLuxkEIOqvu9lsKAqGxQ+RfiHvlRmhV8qGmd7RA2gFHHjfQTqbqlcY2mnwZsNew2lXiZD/wbj/0XWJgoB6JGqg2RPeUsGgf1TwkxA7d1H1RmboVFAtRyybhRJh7DEUTrTI+k0dHV4OgDdnwrY3vZEecdaowPqNjq22wPI+2yNfMTcJrJgHR9EJCWjasH7dvrtjuT3ZxvEG43GO1v6Jn/HahRkRa9uFkcEtrC3gzRaImt0FUhvy/0OwnFVU3IgX+WzBOWzPK5H2IMDqZe1AdalBFM9lUvJls2onrZdnCQyPvnblhJ+FNJ3Sb1V9V3VoWpl+vwR4jz53xZIAwzNzcsJwvD/CUz/DxE37jbUnmJ+59EemO5nWRqEFg3WX18YSjgLslxANxLyrX89FXR5BvHjDouyJZ2Jjougm1HbQ3R36N0im7Uh6J5/2quO/jqdUbeIbbKA8rZ4XehuHBhYp15c3cGlc4h2Vh3de2oOnFySe0mhHf3TJRmlYQSAGwThH9BIa3/kAzZmdHcLwqo6jZ2Z6F5vFvMRyrfIFlDeam0LQzTKvYD6OzqnJ893zMmswLXekzXr5S91ns9Jnm9qMX+XaeS5AOCkOs9XA9gsCROyfawRhh8HhZ3RNsloGOQ+vFQP3b0KohEkI9tZih3GaYLwvfDN1n4JVqQ8b1WQ+YVwALAMzeflXNcbwPcdDMzet1gvYxR1l7iKKkLthulnDffznY/ALIJsmW8mFI8D2SKjnVBertHBJcL08gSTjeqQQHW9CfKlr14pz1VOwnd1mO/RkdtlCcAVCvFecmhXKvHOC6RNXISyJw8J9rFY3xdDdqvBEuGg1DoZfQ9q7ug7I+sW5M1yOhq93JCcRYKwvxbKnu+ojkMlfWn82Tmwy9Nhf0nJdb00WkKU+o/U9U83xkJ5Svr5ylGYESh7fsiKNdDcEWyajPqh7IhUB8OTvysyhH0K4e2c8rk0oNsopdPrwR50vNBQ+f4KhO4syQZmBZbPk4XhT/PQJk4wmN/Ku7m5wnjaHm5MklFflA/R6WKAIOyBOW/wW2nEXWlZt6WeyqTeksqRQjl/MKRPNzQv7swQRupV5aRAZlcqeCiwNqFSFith8SyRCzLqjW+fE9LBNgEbm2v8SyNuL8u6mfS9NtOAzQ7xVEcfe7aRgqGPynvXYzKEaUPz4HCDsu4ThN0ug40EP0s2QUYtmp1mLKMen52NFC4O6L1nUJaJ92P9I5jVAcAmgdrZq4mtSZfZSwbrpcNj/vcIrD6mIy5M8U1GRcj3oKch7aBUs22rbQZDfs2ADMmSpk+/dX0CrwvT931Jzv88xHr5Gssia8PjfZJREeX76E1jEYmIUIDE15jPEfhXEZSltJ1dZnHA26woNZvORY14thpVxZ1LPxJR08DEpWeSzTM/9JjXf+ew/sY0eLZKIGeAxzy8E1iZ7mpQlssrdJQvS1QlI5uju8qy3ygSUdAw+e7jbAMyXhCE3c1juf03kvpdYUjOE4KwG3vM7/OBlf/ZkfYLygMKKRmt43D6eD6JKGg8bFDWcEHYektst+VgBBsSTB0mv8OT/j08pHmzQVmHCsIuDcx2lDhC6rPoS8uZ6OwMkUQULnb3lG69e1zuEsoZZUifv+W0fk2963lOGH6KoXRXeSizYZ7q6neW63IPAJsL43xmy+DWRdmhpG0MJBF5hdRHl4lbO6WjKFMeGOYYkNEjp3bg8yDv+MDK4iph+Cs9tImbLOb/YpSXwN+DbOl2fQAHmCajFvi9851wB+modDDUHY2aarjOlxM0Rt/DIrGDDyOvF2n8Mxs8O10oS9cd0L0BzXLvBXBu1f9bCOM/aVJJG+eI6mEvEDGiQ5GQJio03LQdT4c57PhU4t0aeF12VczX+ynPdwm8Xi4xXI6qul8DYJAwzrOWbOE1AD+t8XvBVlmkkZHLMxHPgwgBJyvE6QDwoNBAL1BIJ+1gouqmCknnMRTxXpRXj4DOTfKkev4qbRCw1EG9HGqxXi5Q1H2OMLyKX74sHi5UXnnsYLA8xuiSkcsGx/dD4eBaxXiHJzbzSh1Drjy3bVeq6+cV3Wo1nBaUd4WVANwSmI2XND8dKN+jo4MXMoQ5TzN/4+sQ6bzk+cMW60X1PeWoqjaxbY3nRztqEwXD4aXlkemm3MIWbcf5JqIFyOZwsZnh2ovuINhZu3bVoEKbuaxC9nNZsc26rkf2SwNDzFtWuxoD9evHfeu+DMD2GcO2AviTj36pGIDBkIjCw32B6XOjMHyvwPTfJMe2Irm9tiUw3SUDnBmB6W7L/+R3BWGlnlNul5BRKWBjIJq3bkYKw6+E2UO5tHEzeVubzKRCQM/I61LimV8yCJBwwCuQuVEanJWMSEREiHWkqsNhAeh+VI5t48caMynfd0ANB7C6idqEzY1oUm/npawzIxIREVJdFSLW/WcA7smpTRwAYKFG/G4APvek+0Sob0LRmVX5bBMtgen0RhoZFSDzEaaCM0lEJCTHaRZg7yxGPewKuXuimGzBxH1QG8D9/UUHAZhkQM7qyNpEwUEaknLdGkDftJnRLRYLuQDzh8uI/BHSbRbS6p90RK7K6eUc1v8CC/VyOLLv8jJRL49H2iamRzCInygM/1YaGVUXcgFm3AAVOBvKFSH1syx/iCXZjyfy37Uk/5yc2vm8JF+2dr2+nsh/xWInWbBss7talt+uKaOLIGyLpq4SlLKQUQXrJQnsD9ka7wCSUG7xdlKv+xlucK5sZUuYXbqrkNDUHNXxFVV1MtRRmjsn6S0yJG9yIm+SA91fTtJqDbRNSDxof2GgHiVo+zrDdQ69EoQEIwHMEozA3kD5/eTTAejeHcB8lJeMsmJqQkKEPXRJ6uUoQZwZAMYGov9oALMF4ZclqwJN6xaNZEQQBEF4R5FFQBAEQfjG/wEsZ2FcXFc57gAAAABJRU5ErkJggg==">
+ <div class="vsep"></div>
+ <div class="ttl"><span class="chip-s">Khoa học tự nhiên 8</span><h1>Sự truyền nhiệt – Luyện tập</h1></div>
+ <button class="fs" id="fs" aria-label="Toàn màn hình" title="Toàn màn hình"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+</header>
+<div class="main">
+ <div class="frame" id="frame">
+  <div class="ctx" id="ctx" aria-live="polite"></div>
+  <div class="stage" id="stage"></div>
+  <div class="foot" id="foot"></div>
+ </div>
+</div>
+
+<div id="cover" data-yk-cover role="dialog" aria-label="Bắt đầu học liệu">
+ <div class="cv-t"><div class="cv-k">KHTN 8 · BÀI 28</div><h2>Sự truyền nhiệt – Luyện tập theo dạng</h2></div>
+ <div class="cv-b"><button class="b1" id="cvFull" type="button">Học toàn màn hình</button><button class="b2" id="cvHere" type="button">Học ngay tại đây</button></div>
+</div>
+
+<div class="dlg" id="dlg" role="dialog" aria-modal="true" aria-labelledby="dlgT" hidden>
+ <div class="dlg-c">
+  <div class="dlg-h"><h2 id="dlgT">Nguồn hình ảnh</h2><button class="x" id="dlgX" type="button" aria-label="Đóng">✕</button></div>
+  <div class="dlg-b" id="dlgB"></div>
+ </div>
+</div>
+
+<!-- ===================== DỮ LIỆU HỌC LIỆU (sửa câu hỏi tại đây) ===================== -->
+<script type="application/json" id="lesson-data">
+{
+ "groups": [
+  {
+   "id": "type01",
+   "title": "Xác định hình thức và chiều truyền nhiệt",
+   "intro": {
+    "description": "Dạng bài yêu cầu nhận diện hình thức truyền nhiệt và xác định chiều truyền nhiệt trong các hiện tượng thực tế.",
+    "methods": [
+     "Xác định <b>nguồn nhiệt</b> (vật nóng hơn) và <b>vật nhận nhiệt</b> (vật lạnh hơn).",
+     "Nhận diện <b>hình thức truyền nhiệt</b> dựa trên dấu hiệu đặc trưng trong bảng.",
+     "Xác định <b>chiều truyền nhiệt</b>: từ nơi có nhiệt độ cao đến nơi có nhiệt độ thấp."
+    ],
+    "extra": { "type": "table", "head": ["Hình thức", "Dấu hiệu nhận biết"], "rows": [
+     ["<i class='d cond'></i> Dẫn nhiệt", "Truyền nhiệt qua vật chất, không có sự chuyển động thành dòng của vật chất"],
+     ["<i class='d conv'></i> Đối lưu", "Truyền nhiệt nhờ dòng chuyển động của chất lỏng hoặc chất khí"],
+     ["<i class='d rad'></i> Bức xạ nhiệt", "Truyền nhiệt bằng bức xạ, có thể xảy ra trong chân không"]
+    ]},
+    "visual": { "type": "photo", "asset": "boilingPot", "overlay": "intro1" },
+    "split": 46
+   },
+   "questions": [
+    {
+     "id": "type01-q01", "level": "nb",
+     "question": "Một đầu thanh đồng được nung nóng, sau một thời gian đầu còn lại cũng nóng lên. Hình thức truyền nhiệt chủ yếu là gì?",
+     "options": ["Đối lưu.", "Dẫn nhiệt.", "Bức xạ nhiệt.", "Bay hơi."],
+     "correct": 1,
+     "explanation": "Nhiệt truyền dọc theo thanh đồng từ đầu nóng đến đầu lạnh bằng hình thức <b>dẫn nhiệt</b>: các hạt trong thanh truyền năng lượng cho nhau, đồng không chuyển động thành dòng.",
+     "link": "Bước 2 – dấu hiệu của dẫn nhiệt",
+     "visual": { "type": "svg", "name": "rod" }
+    },
+    {
+     "id": "type01-q02", "level": "nb",
+     "question": "Khi đặt một cốc nước lạnh vào chậu nước nóng, nhiệt được truyền theo chiều nào?",
+     "options": ["Từ nước lạnh sang nước nóng.", "Theo cả hai chiều với lượng nhiệt bằng nhau.", "Từ nước nóng sang nước lạnh.", "Không có sự truyền nhiệt."],
+     "correct": 2,
+     "explanation": "Nhiệt truyền từ nơi có nhiệt độ cao đến nơi có nhiệt độ thấp, tức <b>từ nước nóng sang nước lạnh</b>.",
+     "link": "Bước 3 – chiều truyền nhiệt",
+     "visual": { "type": "svg", "name": "bath" },
+     "misconceptions": { "0": "lanh-truyen-sang-nong", "1": "truyen-nhiet-hai-chieu-bang-nhau" }
+    },
+    {
+     "id": "type01-q03", "level": "th",
+     "question": "Khi đun một nồi nước trên bếp, nhiệt truyền qua đáy nồi kim loại, truyền trong nước và truyền từ nguồn nóng bằng tia nhiệt đến người đứng gần lần lượt theo các hình thức nào?",
+     "options": ["Đối lưu – dẫn nhiệt – bức xạ nhiệt.", "Bức xạ nhiệt – đối lưu – dẫn nhiệt.", "Dẫn nhiệt – bức xạ nhiệt – đối lưu.", "Dẫn nhiệt – đối lưu – bức xạ nhiệt."],
+     "correct": 3,
+     "explanation": "Nhiệt truyền qua đáy nồi bằng <b>dẫn nhiệt</b>, được truyền nhờ dòng chuyển động của nước bằng <b>đối lưu</b> và truyền bằng tia nhiệt đến người đứng gần bằng <b>bức xạ nhiệt</b>.",
+     "link": "Bước 2 – đối chiếu dấu hiệu của từng hình thức",
+     "visual": { "type": "svg", "name": "potSide" }
+    }
+   ]
+  },
+  {
+   "id": "type02",
+   "title": "Giải thích hiện tượng truyền nhiệt trong thực tế",
+   "intro": {
+    "description": "Dạng bài yêu cầu vận dụng kiến thức về sự truyền nhiệt để giải thích nguyên nhân của các hiện tượng quen thuộc.",
+    "methods": [
+     "Xác định <b>hình thức truyền nhiệt</b> liên quan đến hiện tượng.",
+     "Xác định <b>tính chất của vật liệu</b> (dẫn nhiệt tốt hay kém, màu và độ nhẵn bề mặt) hoặc <b>đặc điểm của hình thức</b> truyền nhiệt đó.",
+     "Liên hệ nguyên nhân với hiện tượng và đưa ra <b>kết luận</b>."
+    ],
+    "extra": { "type": "flow", "items": [
+     ["Nguyên nhân khoa học", "tính chất vật liệu, đặc điểm hình thức"],
+     ["Quá trình truyền nhiệt", "nhiệt đi từ đâu đến đâu, nhanh hay chậm"],
+     ["Kết quả quan sát", "điều ta thấy hoặc cảm nhận được"]
+    ]},
+    "visual": { "type": "collage", "assets": [["teaGlass", "Cốc trà nóng với thìa kim loại"], ["radiator", "Thiết bị sưởi trong phòng"]] },
+    "split": 46
+   },
+   "questions": [
+    {
+     "id": "type02-q01", "level": "th",
+     "question": "Vì sao khi chạm vào một thanh sắt và một thanh gỗ có cùng nhiệt độ thấp hơn nhiệt độ tay, ta thường cảm thấy thanh sắt lạnh hơn?",
+     "options": ["Sắt có nhiệt độ thấp hơn gỗ.", "Sắt dẫn nhiệt tốt hơn gỗ.", "Gỗ truyền nhiệt vào tay nhanh hơn.", "Sắt không có khả năng hấp thụ nhiệt."],
+     "correct": 1,
+     "explanation": "Sắt dẫn nhiệt tốt hơn gỗ nên nhiệt từ tay truyền sang sắt nhanh hơn, tạo cảm giác lạnh hơn mặc dù hai thanh có <b>cùng nhiệt độ</b>.",
+     "link": "Bước 2 – tính chất vật liệu: sắt dẫn nhiệt tốt",
+     "visual": { "type": "svg", "name": "woodMetal" },
+     "misconceptions": { "0": "cam-giac-lanh-la-nhiet-do-thap", "2": "go-truyen-nhiet-vao-tay" }
+    },
+    {
+     "id": "type02-q02", "level": "th",
+     "question": "Vì sao thiết bị sưởi thường được đặt ở vị trí thấp trong phòng?",
+     "options": ["Không khí nóng có xu hướng chuyển động xuống dưới.", "Không khí lạnh luôn đứng yên.", "Không khí nóng đi lên, tạo thành dòng đối lưu.", "Để ngăn hoàn toàn bức xạ nhiệt."],
+     "correct": 2,
+     "explanation": "Không khí được làm nóng có khối lượng riêng giảm và chuyển động lên trên. Không khí lạnh hơn chuyển xuống thay thế, tạo thành <b>dòng đối lưu</b> giúp phân bố nhiệt trong phòng.",
+     "link": "Bước 2 – đặc điểm của đối lưu",
+     "visual": { "type": "svg", "name": "room" },
+     "misconceptions": { "0": "khi-nong-di-xuong" }
+    },
+    {
+     "id": "type02-q03", "level": "th",
+     "question": "Hai vật giống nhau về kích thước và chất liệu, một vật có bề mặt đen, một vật có bề mặt trắng, được chiếu sáng trong cùng điều kiện. Vì sao vật màu đen thường nóng lên nhanh hơn?",
+     "options": ["Bề mặt đen thường hấp thụ bức xạ nhiệt tốt hơn.", "Vật màu đen luôn dẫn nhiệt tốt hơn.", "Vật màu trắng không nhận năng lượng.", "Vật màu đen không tỏa nhiệt."],
+     "correct": 0,
+     "explanation": "Trong điều kiện khảo sát tương đương, bề mặt đen thường <b>hấp thụ bức xạ nhiệt tốt hơn</b> bề mặt trắng nên có thể nóng lên nhanh hơn. Bề mặt trắng phản xạ phần lớn tia nhiệt.",
+     "link": "Bước 2 – đặc điểm bề mặt và bức xạ nhiệt",
+     "visual": { "type": "svg", "name": "shirts" },
+     "misconceptions": { "1": "mau-sac-quyet-dinh-dan-nhiet" }
+    }
+   ]
+  },
+  {
+   "id": "type03",
+   "title": "Phân tích và dự đoán kết quả thí nghiệm",
+   "intro": {
+    "description": "Dạng bài yêu cầu phân tích cách bố trí thí nghiệm, dự đoán hiện tượng và xác định các điều kiện cần thiết để so sánh kết quả một cách công bằng.",
+    "methods": [
+     "Xác định <b>mục đích</b> của thí nghiệm.",
+     "Phân tích <b>dụng cụ, nguồn nhiệt và cách bố trí</b>.",
+     "Xác định <b>yếu tố cần thay đổi</b> và các <b>điều kiện cần giữ giống nhau</b>.",
+     "Vận dụng kiến thức để <b>dự đoán hoặc giải thích</b> kết quả."
+    ],
+    "extra": { "type": "fair", "items": [["THAY ĐỔI", "Chỉ một yếu tố cần khảo sát"], ["GIỮ GIỐNG NHAU", "Mọi điều kiện còn lại (khoảng cách, kích thước, nhiệt độ ban đầu…)"]] },
+    "visual": { "type": "svg", "name": "labSet" },
+    "split": 47
+   },
+   "questions": [
+    {
+     "id": "type03-q01", "level": "vd",
+     "question": "Các đinh ghim được gắn bằng những lượng sáp bằng nhau tại nhiều vị trí trên một thanh đồng. Khi nung nóng một đầu thanh, đinh nào thường rơi trước?",
+     "options": ["Đinh xa nguồn nhiệt nhất.", "Tất cả rơi cùng lúc.", "Đinh gần nguồn nhiệt nhất.", "Đinh ở chính giữa thanh."],
+     "correct": 2,
+     "explanation": "Nhiệt được dẫn từ đầu thanh được nung nóng đến các vị trí khác. Vị trí <b>gần nguồn nhiệt</b> thường nóng lên trước, làm sáp nóng chảy và đinh rơi xuống.",
+     "link": "Bước 4 – vận dụng dẫn nhiệt để dự đoán",
+     "visual": { "type": "svg", "name": "pins" },
+     "misconceptions": { "1": "ca-thanh-nong-dong-thoi" }
+    },
+    {
+     "id": "type03-q02", "level": "vd",
+     "question": "Để quan sát rõ dòng đối lưu trong nước, nên bố trí nguồn nhiệt ở đâu?",
+     "options": ["Phía dưới, lệch về một bên bình.", "Phía trên mặt nước.", "Ở ngoài bình và không làm nóng nước.", "Tại vị trí bất kỳ đều cho kết quả giống nhau."],
+     "correct": 0,
+     "explanation": "Khi làm nóng nước ở <b>phía dưới, lệch một bên bình</b>, nước nóng chuyển động lên trên, nước lạnh hơn chuyển xuống thay thế, tạo thành dòng đối lưu dễ quan sát.",
+     "link": "Bước 2 – phân tích vị trí đặt nguồn nhiệt",
+     "visual": { "type": "svg", "name": "beaker" },
+     "misconceptions": { "1": "doi-luu-khi-dun-tu-tren" }
+    },
+    {
+     "id": "type03-q03", "level": "vd",
+     "question": "Hai bình giống nhau, có bề mặt đen và sáng bóng, được đặt ở khoảng cách khác nhau so với nguồn nhiệt để so sánh khả năng hấp thụ bức xạ nhiệt. Cần điều chỉnh yếu tố nào trước tiên?",
+     "options": ["Sơn hai bình cùng màu.", "Đặt hai bình cách nguồn nhiệt một khoảng bằng nhau.", "Thay đổi kích thước một bình.", "Tăng nhiệt độ ban đầu của một bình."],
+     "correct": 1,
+     "explanation": "Cần giữ <b>khoảng cách đến nguồn nhiệt giống nhau</b> để hạn chế sự khác biệt về năng lượng bức xạ tới mỗi bình. Đặc điểm bề mặt là yếu tố cần thay đổi trong phép so sánh này.",
+     "link": "Bước 3 – giữ giống nhau các điều kiện còn lại",
+     "visual": { "type": "svg", "name": "radiation" },
+     "misconceptions": { "0": "nham-bien-thay-doi" }
+    }
+   ]
+  },
+  {
+   "id": "type04",
+   "title": "Tính toán và phân tích số liệu về sự truyền nhiệt",
+   "intro": {
+    "description": "Dạng bài yêu cầu đọc bảng số liệu, biểu đồ và thực hiện các phép tính đơn giản để nhận xét sự thay đổi nhiệt độ.",
+    "methods": [
+     "Đọc từ đề, bảng hoặc đồ thị: <b>nhiệt độ ban đầu</b>, <b>nhiệt độ sau khảo sát</b> và <b>thời gian</b> khảo sát.",
+     "Tính <b>độ giảm nhiệt độ ΔT</b>, rồi tính <b>tốc độ giảm nhiệt độ trung bình</b> nếu đề yêu cầu.",
+     "So sánh: cùng nhiệt độ ban đầu, cùng điều kiện, cùng thời gian → vật có <b>ΔT nhỏ hơn</b> giữ nhiệt tốt hơn trong phép khảo sát đó."
+    ],
+    "extra": { "type": "formula" },
+    "visual": { "type": "svg", "name": "intro4" },
+    "split": 47
+   },
+   "questions": [
+    {
+     "id": "type04-q01", "level": "nb",
+     "question": "Một cốc nước giảm nhiệt độ từ 80 °C xuống 56 °C sau 12 phút. Độ giảm nhiệt độ là bao nhiêu?",
+     "options": ["12 °C.", "24 °C.", "56 °C.", "136 °C."],
+     "correct": 1,
+     "explanation": "<div class='calc'>ΔT = T<sub>ban đầu</sub> − T<sub>sau</sub> = 80 − 56 = 24 °C</div>Độ giảm nhiệt độ của cốc nước là <b>24 °C</b>.",
+     "link": "Bước 2 – công thức ΔT",
+     "visual": { "type": "svg", "name": "cups", "mode": 1 },
+     "misconceptions": { "2": "nham-nhiet-do-sau-la-do-giam", "3": "cong-thay-vi-tru" }
+    },
+    {
+     "id": "type04-q02", "level": "th",
+     "question": "Cốc nước giảm nhiệt độ từ 80 °C xuống 56 °C trong 12 phút. Tốc độ giảm nhiệt độ trung bình là bao nhiêu?",
+     "options": ["0,5 °C/phút.", "12 °C/phút.", "24 °C/phút.", "2 °C/phút."],
+     "correct": 3,
+     "explanation": "<div class='calc'>ΔT = 80 − 56 = 24 °C</div><div class='calc'>v<sub>tb</sub> = ΔT / Δt = 24 / 12 = 2 °C/phút</div>Mỗi phút, nhiệt độ của cốc nước giảm trung bình <b>2 °C</b>.",
+     "link": "Bước 2 – công thức v = ΔT / Δt",
+     "visual": { "type": "svg", "name": "cups", "mode": 2 },
+     "misconceptions": { "0": "chia-nguoc-thoi-gian-cho-nhiet-do", "2": "nham-do-giam-voi-toc-do" }
+    },
+    {
+     "id": "type04-q03", "level": "vd",
+     "question": "Ba cốc có cùng lượng nước, cùng nhiệt độ ban đầu 80 °C và được đặt trong cùng điều kiện môi trường. Sau 20 phút, cốc nào có khả năng giữ nhiệt tốt nhất trong phép khảo sát?",
+     "options": ["Cốc A.", "Cốc B.", "Cốc C.", "Cả ba như nhau."],
+     "correct": 2,
+     "explanation": "Độ giảm nhiệt độ sau 20 phút:<div class='calc'>Cốc A: 80 − 49 = 31 °C</div><div class='calc'>Cốc B: 80 − 61 = 19 °C</div><div class='calc'>Cốc C: 80 − 70 = 10 °C</div>Cốc C có độ giảm nhiệt độ nhỏ nhất nên <b>giữ nhiệt tốt nhất</b> trong điều kiện khảo sát.",
+     "link": "Bước 3 – so sánh ΔT trong cùng điều kiện",
+     "visual": { "type": "chart" },
+     "split": 52,
+     "misconceptions": { "0": "chon-do-giam-lon-nhat" }
+    }
+   ]
+  },
+  {
+   "id": "type05",
+   "title": "Lựa chọn vật liệu và giải pháp kiểm soát sự truyền nhiệt",
+   "intro": {
+    "description": "Dạng bài yêu cầu lựa chọn vật liệu hoặc giải pháp phù hợp để tăng cường hoặc hạn chế sự truyền nhiệt trong đời sống.",
+    "methods": [
+     "Xác định mục đích sử dụng: cần <b>tăng cường</b> hay <b>hạn chế</b> truyền nhiệt.",
+     "Xác định <b>hình thức truyền nhiệt</b> cần tác động.",
+     "Lựa chọn <b>vật liệu hoặc giải pháp</b> phù hợp theo bảng."
+    ],
+    "extra": { "type": "table", "head": ["Hình thức", "Muốn tăng cường", "Muốn hạn chế"], "rows": [
+     ["<i class='d cond'></i> Dẫn nhiệt", "Dùng vật dẫn nhiệt tốt", "Dùng vật cách nhiệt tốt"],
+     ["<i class='d conv'></i> Đối lưu", "Tạo điều kiện cho chất lỏng, chất khí lưu thông", "Hạn chế sự lưu thông của chất lỏng, chất khí"],
+     ["<i class='d rad'></i> Bức xạ", "Dùng bề mặt hấp thụ tốt", "Che chắn hoặc dùng bề mặt phản xạ phù hợp"]
+    ]},
+    "visual": { "type": "collage", "assets": [["fryingPan", "Dụng cụ nấu ăn"], ["vacuumFlask", "Bình giữ nhiệt"], ["metalRoof", "Mái tôn"]] },
+    "split": 45
+   },
+   "questions": [
+    {
+     "id": "type05-q01", "level": "th",
+     "question": "Nên sử dụng vật liệu nào để làm cán của dụng cụ nấu ăn nhằm hạn chế truyền nhiệt đến tay?",
+     "options": ["Đồng.", "Nhôm.", "Thép.", "Gỗ."],
+     "correct": 3,
+     "explanation": "Gỗ <b>dẫn nhiệt kém</b> hơn các kim loại được liệt kê nên giúp hạn chế nhiệt truyền từ thân dụng cụ nấu ăn đến tay người sử dụng.",
+     "link": "Bước 1–3 – hạn chế dẫn nhiệt: dùng vật cách nhiệt",
+     "visual": { "type": "photo", "asset": "fryingPan", "overlay": "pan" },
+     "misconceptions": { "0": "kim-loai-cach-nhiet", "1": "kim-loai-cach-nhiet", "2": "kim-loai-cach-nhiet" }
+    },
+    {
+     "id": "type05-q02", "level": "vd",
+     "question": "Biện pháp nào phù hợp nhất để giảm dẫn nhiệt trực tiếp qua mái tôn vào nhà?",
+     "options": ["Tăng số lượng đèn trong nhà.", "Bổ sung lớp vật liệu cách nhiệt dưới mái.", "Sử dụng rèm cửa màu tối.", "Đóng kín mọi cửa vào mọi thời điểm."],
+     "correct": 1,
+     "explanation": "Lớp vật liệu cách nhiệt dưới mái làm tăng khả năng <b>cản trở sự dẫn nhiệt</b> qua mái, từ đó hạn chế nhiệt truyền từ môi trường nóng bên ngoài vào nhà.",
+     "link": "Bước 2–3 – hạn chế dẫn nhiệt qua mái",
+     "visual": { "type": "photo", "asset": "metalRoof", "overlay": "house", "stack": "roofCut" }
+    },
+    {
+     "id": "type05-q03", "level": "vd",
+     "question": "Cấu tạo nào của bình giữ nhiệt có thể đồng thời hạn chế dẫn nhiệt, đối lưu và bức xạ nhiệt?",
+     "options": ["Hai lớp vỏ có khoảng chân không, bề mặt phản xạ nhiệt và nắp kín.", "Một lớp vỏ kim loại mỏng, không có nắp.", "Hai lớp kim loại tiếp xúc hoàn toàn với nhau.", "Vỏ thủy tinh trong suốt và nắp mở."],
+     "correct": 0,
+     "explanation": "Khoảng chân không hạn chế <b>dẫn nhiệt</b> và <b>đối lưu</b> qua khoảng giữa hai vách. Bề mặt phản xạ giúp hạn chế <b>bức xạ nhiệt</b>. Nắp kín giúp giảm sự trao đổi không khí và hạn chế thất thoát nhiệt.",
+     "link": "Bước 2–3 – hạn chế cả ba hình thức",
+     "visual": { "type": "photo", "asset": "vacuumFlask", "overlay": "flask", "revSvg": "flaskCut" },
+     "misconceptions": { "2": "tiep-xuc-kim-loai-giu-nhiet" }
+    }
+   ]
+  }
+ ],
+ "coolingData": {
+  "time": [0, 5, 10, 15, 20],
+  "series": [
+   { "id": "A", "label": "Cốc A", "color": "#d9822b", "shape": "circle", "values": [80, 70, 62, 55, 49] },
+   { "id": "B", "label": "Cốc B", "color": "#3b7dd8", "shape": "square", "values": [80, 74, 69, 65, 61] },
+   { "id": "C", "label": "Cốc C", "color": "#8a56c2", "shape": "triangle", "values": [80, 77, 74, 72, 70] }
+  ]
+ }
+}
+</script>
+
+<script>
+/* ===================== TÀI NGUYÊN ẢNH (đã kiểm tra URL & giấy phép) ===================== */
+const IMAGE_ASSETS = {
+  boilingPot: {
+    urls: ["https://upload.wikimedia.org/wikipedia/commons/8/8e/Water_boiling_in_a_pot_on_a_stove.jpg",
+           "https://commons.wikimedia.org/wiki/Special:FilePath/Water_boiling_in_a_pot_on_a_stove.jpg"],
+    ar: 918/924, fallback: "potPlain",
+    source: "https://commons.wikimedia.org/wiki/File:Water_boiling_in_a_pot_on_a_stove.jpg",
+    title: "Water boiling in a pot on a stove", author: "Tomwsulcer", license: "CC0 1.0",
+    licenseUrl: "https://creativecommons.org/publicdomain/zero/1.0/", alt: "Nồi nước đang được đun trên bếp"
+  },
+  teaGlass: {
+    urls: ["https://upload.wikimedia.org/wikipedia/commons/thumb/1/1c/Glass_tea_cup.jpg/960px-Glass_tea_cup.jpg",
+           "https://commons.wikimedia.org/wiki/Special:FilePath/Glass_tea_cup.jpg?width=960"],
+    ar: 960/654, fallback: "teaPlain",
+    source: "https://commons.wikimedia.org/wiki/File:Glass_tea_cup.jpg",
+    title: "Glass tea cup", author: "Zeynel Cebeci", license: "CC BY-SA 4.0",
+    licenseUrl: "https://creativecommons.org/licenses/by-sa/4.0/", alt: "Cốc trà nóng có thìa kim loại"
+  },
+  radiator: {
+    urls: ["https://upload.wikimedia.org/wikipedia/commons/thumb/f/fd/Room_radiator.jpg/960px-Room_radiator.jpg",
+           "https://commons.wikimedia.org/wiki/Special:FilePath/Room_radiator.jpg?width=960"],
+    ar: 960/682, fallback: "roomPlain",
+    source: "https://commons.wikimedia.org/wiki/File:Room_radiator.jpg",
+    title: "Room radiator", author: "Tarasna0922", license: "CC BY-SA 4.0",
+    licenseUrl: "https://creativecommons.org/licenses/by-sa/4.0/", alt: "Thiết bị sưởi trong phòng"
+  },
+  fryingPan: {
+    urls: ["https://upload.wikimedia.org/wikipedia/commons/thumb/f/ff/Frying_Pan_2_2019-03-21.jpg/960px-Frying_Pan_2_2019-03-21.jpg",
+           "https://commons.wikimedia.org/wiki/Special:FilePath/Frying_Pan_2_2019-03-21.jpg?width=960"],
+    ar: 960/720, fallback: "panPlain",
+    source: "https://commons.wikimedia.org/wiki/File:Frying_Pan_2_2019-03-21.jpg",
+    title: "Frying Pan 2 2019-03-21", author: "FASTILY", license: "CC BY-SA 4.0",
+    licenseUrl: "https://creativecommons.org/licenses/by-sa/4.0/", alt: "Chiếc chảo rán đặt trên mặt bàn"
+  },
+  metalRoof: {
+    urls: ["https://upload.wikimedia.org/wikipedia/commons/thumb/6/62/Pink_cinder-block_house_with_a_corrugated-metal_roof_in_El_D%C3%A1til%2C_Margarita_Island%2C_Venezuela.jpg/960px-Pink_cinder-block_house_with_a_corrugated-metal_roof_in_El_D%C3%A1til%2C_Margarita_Island%2C_Venezuela.jpg",
+           "https://commons.wikimedia.org/wiki/Special:FilePath/Pink_cinder-block_house_with_a_corrugated-metal_roof_in_El_D%C3%A1til,_Margarita_Island,_Venezuela.jpg?width=960"],
+    ar: 960/535, fallback: "housePlain",
+    source: "https://commons.wikimedia.org/wiki/File:Pink_cinder-block_house_with_a_corrugated-metal_roof_in_El_D%C3%A1til,_Margarita_Island,_Venezuela.jpg",
+    title: "Pink cinder-block house with a corrugated-metal roof (El Dátil, Margarita Island, Venezuela)", author: "Wilfredo Rodríguez (Wilfredor)", license: "CC0 1.0",
+    licenseUrl: "https://creativecommons.org/publicdomain/zero/1.0/", alt: "Ngôi nhà một tầng lợp mái tôn trong ngày nắng"
+  },
+  vacuumFlask: {
+    urls: ["https://upload.wikimedia.org/wikipedia/commons/thumb/2/26/%D0%A2%D0%B5%D1%80%D0%BC%D0%BE%D1%81_%284%29.jpg/960px-%D0%A2%D0%B5%D1%80%D0%BC%D0%BE%D1%81_%284%29.jpg",
+           "https://upload.wikimedia.org/wikipedia/commons/thumb/d/dd/Thermos_flask_Termoverken.jpg/960px-Thermos_flask_Termoverken.jpg"],
+    ar: 960/1280, fallback: "flaskPlain",
+    source: "https://commons.wikimedia.org/wiki/File:%D0%A2%D0%B5%D1%80%D0%BC%D0%BE%D1%81_(4).jpg",
+    title: "Термос (4)", author: "Schekinov Alexey Victorovich", license: "CC BY-SA 4.0",
+    licenseUrl: "https://creativecommons.org/licenses/by-sa/4.0/", alt: "Bình giữ nhiệt nhìn từ bên ngoài",
+    alt2: { source: "https://commons.wikimedia.org/wiki/File:Thermos_flask_Termoverken.jpg", title: "Thermos flask Termoverken", author: "Bengt Oberger", license: "CC BY-SA 4.0" }
+  }
+};
+
+/* ===================== DỮ LIỆU ===================== */
+const $ = id => document.getElementById(id);
+const DATA = JSON.parse($('lesson-data').textContent);
+const GROUPS = DATA.groups;
+const COOL = DATA.coolingData;
+const ALLQ = [];
+GROUPS.forEach((g, gi) => g.questions.forEach((q, qi) => ALLQ.push(Object.assign(q, { gi, qi, groupId: g.id }))));
+const TOTAL = ALLQ.length;            // 15
+const MODULE_ID = 'khtn8-b28-s38';    // giữ nguyên module ID của file mẫu
+const LETTERS = ['A', 'B', 'C', 'D'];
+const OPT_IDS = ['a', 'b', 'c', 'd'];
+const pad2 = n => String(n).padStart(2, '0');
+const nbsp = s => String(s).replace(/ (°C|phút)/g, '\u00a0$1');
+const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const hasYK = () => typeof window.YK === 'object' && window.YK;
+
+/* ===================== STATE ===================== */
+const state = {
+  groupIndex: 0,
+  phase: 'intro',          // intro | question | result | review
+  questionIndex: 0,
+  selectedOption: null,    // chỉ số gốc của đáp án đang chọn (chưa kiểm tra)
+  changes: 0,
+  answers: {},             // qid -> {groupId, questionId, selected, correct, isCorrect, checked}
+  optionOrders: {},        // qid -> thứ tự hiển thị (chỉ số gốc), xáo một lần mỗi lượt
+  showingResult: false,
+  completionSent: false,
+  reviewIndex: 0
+};
+
+function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+function el(tag, cls, html) { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; }
+function calculateScore() { return ALLQ.filter(q => state.answers[q.id] && state.answers[q.id].checked && state.answers[q.id].isCorrect).length; }
+function checkedCount() { return ALLQ.filter(q => state.answers[q.id] && state.answers[q.id].checked).length; }
+function groupScore(g) { return g.questions.filter(q => state.answers[q.id] && state.answers[q.id].isCorrect).length; }
+
+/* ===================== SVG: TIỆN ÍCH ===================== */
+const W = 640, H = 480;
+const svg = (inner, label, vb = `0 0 ${W} ${H}`) => `<svg class="dg" viewBox="${vb}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="${label || ''}">${inner}</svg>`;
+const lbl = (x, y, t, cls = '', a = 'middle') => `<text x="${x}" y="${y}" text-anchor="${a}" class="${cls}">${t}</text>`;
+function tag(x, y, t, cls = '') {
+  const w = Math.round(t.replace(/<[^>]+>/g, '').length * 8.7 + 26);
+  return `<g class="tg ${cls}"><rect x="${x - w / 2}" y="${y - 16}" width="${w}" height="32" rx="16"/><text x="${x}" y="${y + 6}" text-anchor="middle">${t}</text></g>`;
+}
+const badge = (x, y, n, cls = '') => `<g class="bd ${cls}"><circle cx="${x}" cy="${y}" r="15"/><text x="${x}" y="${y + 6}" text-anchor="middle">${n}</text></g>`;
+const flame = (x, y, s = 1) => `<g transform="translate(${x} ${y}) scale(${s})"><ellipse cx="0" cy="-40" rx="34" ry="52" fill="url(#gGlow)" opacity=".7"/><path d="M0 0 C-22 -4 -26 -30 -12 -52 C-6 -62 -4 -74 -8 -88 C10 -76 22 -58 20 -36 C26 -42 28 -50 26 -58 C40 -40 36 -6 0 0Z" fill="url(#gFlame)"/><path d="M0 -4 C-10 -6 -12 -20 -4 -32 C0 -38 0 -44 -2 -50 C8 -40 12 -28 8 -14 C10 -10 8 -6 0 -4Z" fill="#fff4c4" opacity=".9"/></g>`;
+const ghostFlame = (x, y, s = .5) => `<g transform="translate(${x} ${y}) scale(${s})" opacity=".35"><path d="M0 0 C-22 -4 -26 -30 -12 -52 C-6 -62 -4 -74 -8 -88 C10 -76 22 -58 20 -36 C26 -42 28 -50 26 -58 C40 -40 36 -6 0 0Z" fill="#8aa3a0"/></g>`;
+const bench = () => `<ellipse cx="330" cy="420" rx="290" ry="12" fill="#0b2e2c" opacity=".06"/><rect x="30" y="408" width="580" height="10" rx="5" fill="#d5e2de"/>`;
+const stand = () => `<rect x="500" y="392" width="100" height="18" rx="6" fill="url(#gMetalV)"/><rect x="543" y="118" width="10" height="276" rx="3" fill="url(#gMetal)"/><rect x="528" y="160" width="40" height="38" rx="7" fill="#4f6670"/><circle cx="548" cy="179" r="5" fill="#9fb3b9"/>`;
+function burner(x, base) {
+  return `<g filter="url(#fSh)"><path d="M${x - 48} ${base} Q${x - 58} ${base - 60} ${x - 18} ${base - 72} L${x + 18} ${base - 72} Q${x + 58} ${base - 60} ${x + 48} ${base} Z" fill="#e4f2f7" stroke="#9cc0cc" stroke-width="2"/><path d="M${x - 43} ${base - 4} Q${x - 48} ${base - 34} ${x - 30} ${base - 40} L${x + 30} ${base - 40} Q${x + 48} ${base - 34} ${x + 43} ${base - 4}Z" fill="#bfe0ec" opacity=".85"/><rect x="${x - 14}" y="${base - 86}" width="28" height="16" rx="3" fill="#8a9aa0"/><rect x="${x - 3}" y="${base - 94}" width="6" height="10" fill="#f3e9d2"/></g>${flame(x, base - 92, 1.4)}`;
+}
+const rodBody = () => `<rect x="70" y="168" width="490" height="22" rx="11" fill="url(#gCopper)"/><rect x="82" y="172" width="466" height="4" rx="2" fill="#fff" opacity=".35"/>`;
+const rodHeat = () => `<rect x="70" y="168" width="490" height="22" rx="11" fill="url(#gRodHeat)"/>`;
+function thermo(x, top, bottom, T, tagCls = 'hot') {
+  const yT = bottom - 14 - T * 2.2;
+  let ticks = '';
+  for (let t = 0; t <= 100; t += 20) { const y = bottom - 14 - t * 2.2; ticks += `<path d="M${x + 7} ${y}h7" stroke="#8aa3a0" stroke-width="1.5"/>`; }
+  return `<rect x="${x - 7}" y="${top}" width="14" height="${bottom - top}" rx="7" fill="#fbfdfd" stroke="#a9bcbf" stroke-width="2"/>${ticks}<rect x="${x - 3}" y="${yT}" width="6" height="${bottom - yT}" rx="3" fill="#e0533a"/><circle cx="${x}" cy="${bottom}" r="12" fill="#e0533a" stroke="#c4402a" stroke-width="2"/>${tag(x, top - 24, T + ' °C', tagCls)}`;
+}
+const tshirt = (cx, top, fill, stroke) => `<path transform="translate(${cx} ${top})" d="M-30 0 C-20 16 20 16 30 0 L82 18 L106 72 L70 86 L62 66 L62 210 L-62 210 L-62 66 L-70 86 L-106 72 L-82 18 Z" fill="${fill}" stroke="${stroke}" stroke-width="2.5" stroke-linejoin="round" filter="url(#fSh)"/><path d="M${cx - 16} ${top - 2} Q${cx} ${top - 30} ${cx + 16} ${top - 2}" fill="none" stroke="#7f9296" stroke-width="3"/><path d="M${cx} ${top - 22} v-14" stroke="#7f9296" stroke-width="3"/>`;
+
+/* ===================== SVG: HÌNH TỰ DỰNG ===================== */
+const DIAG = {
+  rod(o = {}) {
+    let s = bench() + stand() + rodBody() + burner(115, 410);
+    if (o.rev) s += `<g class="rv">${rodHeat()}<path class="ar hot" d="M170 146 H440" marker-end="url(#mHot)"/>${tag(305, 70, 'Dẫn nhiệt: nhiệt truyền dọc theo thanh', 'hot')}</g>`;
+    s += tag(320, 230, 'Thanh đồng') + lbl(115, 452, 'Đèn cồn (nguồn nhiệt)', 'lb-s');
+    s += `<path class="ld" d="M112 138 L96 166"/>` + lbl(118, 130, 'Đầu được nung nóng', 'lb-s') + `<path class="ld" d="M512 138 L530 162"/>` + lbl(500, 130, 'Đầu còn lại', 'lb-s');
+    return svg(s, 'Thanh đồng nằm ngang, một đầu được nung nóng bằng đèn cồn');
+  },
+  pins(o = {}) {
+    const xs = [180, 260, 340, 420, 500];
+    let s = bench() + stand() + rodBody() + burner(110, 410);
+    if (o.rev) s += `<g class="rv">${rodHeat()}</g>`;
+    xs.forEach((x, i) => {
+      const fall = o.rev && i === 0 ? ' fall' : '';
+      s += `<g class="pin${fall}"><path d="M${x} 198 V262" stroke="#7c8a92" stroke-width="3.5" stroke-linecap="round"/><circle cx="${x}" cy="262" r="2.5" fill="#7c8a92"/><ellipse cx="${x}" cy="195" rx="12" ry="8" fill="#f4e4b6" stroke="#d6c189" stroke-width="1.5"/><circle cx="${x}" cy="197" r="4" fill="#a9b5ba"/></g>`;
+      if (!o.bare) s += badge(x, 292, i + 1, 'soft');
+    });
+    if (!o.bare) {
+      s += tag(330, 138, 'Thanh đồng') + lbl(110, 452, 'Đèn cồn', 'lb-s') + lbl(550, 452, 'Giá đỡ', 'lb-s');
+      s += o.rev ? `<g class="rv">${tag(330, 346, 'Đinh gần nguồn nhiệt nhất rơi trước', 'hot')}</g>` : tag(330, 346, 'Đinh ghim gắn bằng sáp (như nhau)');
+    }
+    return svg(s, 'Thanh đồng có các đinh ghim gắn bằng sáp, một đầu được nung nóng');
+  },
+  bath(o = {}) {
+    let s = `<ellipse cx="320" cy="418" rx="250" ry="12" fill="#0b2e2c" opacity=".07"/>`;
+    s += `<path d="M86 206 L554 206 L522 398 Q520 412 506 412 L134 412 Q120 412 118 398 Z" fill="#e9eff1" stroke="#9fb0b6" stroke-width="3" filter="url(#fSh)"/>`;
+    s += `<path d="M96 246 L544 246 L518 396 Q516 404 506 404 L134 404 Q124 404 122 396 Z" fill="url(#gHot)"/>`;
+    s += `<path d="M96 246 q28 -7 56 0 t56 0 t56 0 t56 0 t56 0 t56 0 t56 0 t56 0" fill="none" stroke="#fff" stroke-width="3" opacity=".7"/>`;
+    s += `<path class="steam" d="M150 200 q-12 -20 0 -40 q12 -20 0 -40"/><path class="steam" d="M200 196 q12 -18 0 -36 q-12 -18 0 -36"/><path class="steam" d="M450 198 q-12 -20 0 -40 q12 -20 0 -40"/><path class="steam" d="M500 196 q12 -18 0 -36 q-12 -18 0 -36"/>`;
+    s += `<rect x="262" y="126" width="116" height="236" rx="12" fill="url(#gGlass)" stroke="#8fb6c4" stroke-width="3"/><rect x="270" y="186" width="100" height="168" rx="8" fill="url(#gCold)"/>`;
+    s += `<rect x="286" y="198" width="26" height="26" rx="5" fill="#f4fbff" stroke="#b6d7ea" transform="rotate(-12 299 211)"/><rect x="322" y="206" width="24" height="24" rx="5" fill="#f4fbff" stroke="#b6d7ea" transform="rotate(10 334 218)"/>`;
+    if (o.rev) s += `<g class="rv"><path class="ar hot" d="M140 330 H246" marker-end="url(#mHot)"/><path class="ar hot" d="M500 330 H394" marker-end="url(#mHot)"/><path class="ar hot" d="M200 290 H246" marker-end="url(#mHot)"/><path class="ar hot" d="M440 290 H394" marker-end="url(#mHot)"/>${tag(320, 50, 'Nhiệt truyền: nước nóng → nước lạnh', 'hot')}</g>`;
+    s += tag(320, 98, 'Cốc nước lạnh', 'cold') + tag(320, 450, 'Chậu nước nóng', 'hot');
+    return svg(s, 'Cốc nước lạnh đặt trong chậu nước nóng');
+  },
+  potSide(o = {}) {
+    let s = `<rect x="50" y="346" width="380" height="76" rx="10" fill="#3b474d"/><rect x="50" y="342" width="380" height="12" rx="5" fill="#5b686e"/><circle cx="100" cy="390" r="10" fill="#8c999e"/><circle cx="136" cy="390" r="10" fill="#8c999e"/>`;
+    s += flame(200, 344, .42) + flame(240, 344, .5) + flame(280, 344, .42);
+    s += `<rect x="104" y="212" width="40" height="12" rx="6" fill="#4b5a60"/><rect x="336" y="212" width="40" height="12" rx="6" fill="#4b5a60"/>`;
+    s += `<rect x="140" y="194" width="200" height="140" rx="12" fill="url(#gMetal)" filter="url(#fSh)"/><rect x="140" y="320" width="200" height="14" rx="6" fill="#56676e"/>`;
+    s += `<rect x="154" y="224" width="172" height="92" rx="6" fill="url(#gWater)"/><path d="M154 228 q21.5 -6 43 0 t43 0 t43 0 t43 0" stroke="#fff" stroke-width="3" fill="none" opacity=".8"/>`;
+    s += `<g fill="none" stroke="#fff" stroke-width="2" opacity=".8"><circle cx="196" cy="296" r="4"/><circle cx="236" cy="276" r="3"/><circle cx="276" cy="300" r="4"/><circle cx="300" cy="266" r="3"/></g>`;
+    s += `<rect x="132" y="186" width="216" height="12" rx="6" fill="#9fb0b6"/>`;
+    if (o.plain) return svg(s, 'Nồi nước đang được đun trên bếp', '40 140 400 300');
+    s += `<rect x="470" y="420" width="150" height="4" rx="2" fill="#d5e2de"/><g fill="#a9bebb"><circle cx="545" cy="180" r="24"/><path d="M505 222 Q545 202 585 222 L592 330 L572 330 L570 420 L520 420 L518 330 L498 330Z"/></g>`;
+    s += `<path class="ld" d="M124 312 L146 326"/>` + badge(112, 304, 1) + badge(240, 270, 2) + badge(545, 132, 3);
+    if (o.rev) {
+      s += `<g class="rv">${tag(100, 262, 'Dẫn nhiệt', 'hot')}`;
+      s += `<path class="ar hot thin" d="M240 308 V246" marker-end="url(#mHot)"/><path class="ar cold thin" d="M196 240 C172 248 170 296 196 308" marker-end="url(#mCold)"/><path class="ar cold thin" d="M284 240 C308 248 310 296 284 308" marker-end="url(#mCold)"/>${tag(240, 160, 'Đối lưu', 'cold')}`;
+      s += `<path class="ar hot thin" d="M362 236 q8 -8 16 0 t16 0 t16 0 t16 0 t16 0 t16 0 t14 0" marker-end="url(#mHot)"/><path class="ar hot thin" d="M362 276 q8 -8 16 0 t16 0 t16 0 t16 0 t16 0 t16 0 t14 0" marker-end="url(#mHot)"/>${tag(440, 196, 'Bức xạ nhiệt', 'hot')}</g>`;
+    }
+    s += lbl(118, 462, '① Đáy nồi kim loại', 'lb-s') + lbl(318, 462, '② Nước trong nồi', 'lb-s') + lbl(520, 462, '③ Người đứng gần', 'lb-s');
+    return svg(s, 'Nồi nước trên bếp với ba vị trí cần phân tích');
+  },
+  woodMetal(o = {}) {
+    let s = `<path d="M30 320 L610 320 L630 410 L10 410Z" fill="#e7eeec"/>`;
+    s += `<g filter="url(#fSh)"><path d="M70 262 L100 236 L320 236 L290 262Z" fill="#e8c08e"/><path d="M290 262 L320 236 L320 288 L290 314Z" fill="#a26d3b"/><rect x="70" y="262" width="220" height="52" fill="url(#gWood)"/></g>`;
+    s += `<g fill="none" stroke="#8f5e31" stroke-width="1.6" opacity=".45"><path d="M76 276 q60 -6 120 2 t88 -2"/><path d="M76 292 q50 6 110 -2 t98 4"/><path d="M76 305 q70 -4 130 2 t78 -3"/></g>`;
+    s += `<g filter="url(#fSh)"><path d="M350 262 L380 236 L600 236 L570 262Z" fill="#e3eaed"/><path d="M570 262 L600 236 L600 288 L570 314Z" fill="#7f939b"/><rect x="350" y="262" width="220" height="52" fill="url(#gMetalV)"/></g>`;
+    s += `<g stroke="#fff" stroke-width="1.5" opacity=".5"><path d="M356 270 H564"/><path d="M356 300 H564"/></g>`;
+    s += tag(320, 56, 'Hai thanh để cùng trong phòng từ sáng sớm');
+    s += lbl(180, 356, 'Thanh gỗ', 'lb-b') + lbl(460, 356, 'Thanh sắt', 'lb-b') + lbl(180, 382, 'Nhiệt độ 20 °C', 'lb-s') + lbl(460, 382, 'Nhiệt độ 20 °C', 'lb-s');
+    if (o.rev) s += `<g class="rv"><path class="ar hot" d="M420 140 V222" marker-end="url(#mHot)"/><path class="ar hot" d="M460 140 V222" marker-end="url(#mHot)"/><path class="ar hot" d="M500 140 V222" marker-end="url(#mHot)"/><path class="ar hot thin" d="M180 150 V222" marker-end="url(#mHot)"/>${tag(460, 112, 'Sắt: nhiệt từ tay truyền đi nhanh', 'hot')}${tag(180, 122, 'Gỗ: truyền chậm', 'hot')}</g>`;
+    return svg(s, 'Thanh gỗ và thanh sắt đặt cạnh nhau, cùng nhiệt độ', '0 24 640 400');
+  },
+  room(o = {}) {
+    let s = `<rect x="30" y="30" width="580" height="340" fill="#f5f0e6"/><rect x="30" y="30" width="580" height="10" fill="#e4dccb"/><rect x="30" y="352" width="580" height="12" fill="#e9e1d1"/><rect x="30" y="362" width="580" height="58" fill="url(#gWood)"/>`;
+    s += `<g stroke="#9c6a3a" stroke-width="1.2" opacity=".35"><path d="M30 382 H610"/><path d="M30 401 H610"/><path d="M150 362 V382 M330 382 V401 M470 362 V382 M250 401 V420"/></g>`;
+    s += `<rect x="420" y="92" width="140" height="130" rx="4" fill="#d6ecf6" stroke="#fff" stroke-width="8"/><path d="M490 92V222M420 157H560" stroke="#fff" stroke-width="6"/><rect x="410" y="222" width="160" height="10" rx="3" fill="#e4dccb"/>`;
+    s += `<g filter="url(#fSh)"><rect x="66" y="280" width="168" height="8" rx="4" fill="#a7b6bb"/><rect x="66" y="336" width="168" height="8" rx="4" fill="#a7b6bb"/>`;
+    for (let i = 0; i < 8; i++) s += `<rect x="${70 + i * 20}" y="268" width="16" height="84" rx="7" fill="url(#gMetal)" stroke="#9aa9ae" stroke-width="1"/>`;
+    s += `<rect x="74" y="350" width="8" height="12" fill="#8c9ca1"/><rect x="218" y="350" width="8" height="12" fill="#8c9ca1"/></g>`;
+    if (o.plain) return svg(s, 'Thiết bị sưởi trong phòng');
+    if (o.rev) s += `<g class="rv"><path class="ar hot" d="M150 254 C150 160 170 82 270 74 L400 74" marker-end="url(#mHot)"/><path class="ar cold" d="M588 96 L588 318" marker-end="url(#mCold)"/><path class="ar cold" d="M566 340 L262 340" marker-end="url(#mCold)"/>${tag(236, 140, 'Khí nóng nhẹ hơn → đi lên', 'hot')}${tag(500, 268, 'Khí lạnh đi xuống', 'cold')}</g>`;
+    s += tag(150, 240, 'Thiết bị sưởi') + lbl(320, 400, 'Sàn nhà', 'lb-w') + lbl(320, 60, 'Trần nhà', 'lb-s');
+    return svg(s, 'Căn phòng có thiết bị sưởi đặt sát sàn');
+  },
+  shirts(o = {}) {
+    let s = `<circle cx="320" cy="62" r="60" fill="url(#gGlow)"/><circle cx="320" cy="62" r="30" fill="url(#gBulb)"/>`;
+    s += `<g stroke="#e9a93a" stroke-width="3" stroke-dasharray="8 8" stroke-linecap="round"><path d="M296 86 L196 168"/><path d="M284 74 L150 160"/><path d="M344 86 L444 168"/><path d="M356 74 L490 160"/></g>`;
+    s += `<path d="M50 152 H590" stroke="#a9b5b8" stroke-width="4" stroke-linecap="round"/>`;
+    s += tshirt(180, 178, '#262b2f', '#111') + tshirt(460, 178, '#fbfbf8', '#cfd8d6');
+    if (o.rev) s += `<g class="rv"><path class="ar hot" d="M118 214 L160 262" marker-end="url(#mHot)"/><path class="ar hot" d="M240 214 L200 262" marker-end="url(#mHot)"/><path class="ar hot" d="M400 214 L446 250" marker-end="url(#mHot)"/><path class="ar hot thin" d="M474 250 L540 196" marker-end="url(#mHot)"/>${tag(180, 320, 'Hấp thụ nhiều', 'hot')}${tag(460, 320, 'Phản xạ nhiều', 'cold')}</g>`;
+    s += lbl(180, 416, 'Áo màu đen', 'lb-b') + lbl(460, 416, 'Áo màu trắng', 'lb-b') + lbl(320, 456, 'Cùng kiểu dáng, cùng loại vải, cùng được chiếu sáng', 'lb-s');
+    return svg(s, 'Hai áo cùng kiểu, một đen một trắng, cùng được chiếu sáng');
+  },
+  beaker(o = {}) {
+    let s = `<rect x="40" y="458" width="560" height="6" rx="3" fill="#d5e2de"/><path d="M200 406 L180 458 M440 406 L460 458 M320 406 V458" stroke="#7d8d93" stroke-width="6" stroke-linecap="round"/><rect x="176" y="400" width="288" height="8" rx="3" fill="#9aa6ab"/>`;
+    s += `<rect x="204" y="174" width="232" height="222" rx="14" fill="url(#gWater)" opacity=".9"/><path d="M204 176 q29 -6 58 0 t58 0 t58 0 t58 0" fill="none" stroke="#fff" stroke-width="3" opacity=".8"/>`;
+    s += `<path d="M192 100 L200 108 L200 380 Q200 400 220 400 L420 400 Q440 400 440 380 L440 108 L448 100" fill="url(#gGlass)" stroke="#8fb6c4" stroke-width="4" stroke-linejoin="round"/>`;
+    s += `<g stroke="#8fb6c4" stroke-width="2"><path d="M206 220h14M206 270h14M206 320h14"/></g>`;
+    if (!o.bare && !o.rev) {
+      s += ghostFlame(256, 456) + ghostFlame(320, 456) + `<g opacity=".35"><circle cx="320" cy="140" r="18" fill="none" stroke="#8aa3a0" stroke-width="3" stroke-dasharray="5 5"/></g>`;
+      s += `<circle cx="256" cy="430" r="24" fill="none" stroke="#8aa3a0" stroke-width="2.5" stroke-dasharray="6 6"/><circle cx="320" cy="430" r="24" fill="none" stroke="#8aa3a0" stroke-width="2.5" stroke-dasharray="6 6"/>`;
+      s += badge(226, 418, 1, 'soft') + badge(350, 418, 2, 'soft') + badge(352, 128, 3, 'soft');
+      s += tag(320, 46, 'Các vị trí có thể đặt nguồn nhiệt: ① ② ③');
+      s += lbl(560, 300, 'Bình thủy tinh', 'lb-s') + `<path class="ld" d="M510 300 H446"/>`;
+    }
+    if (o.rev) {
+      s += `<g class="rv">${flame(256, 452, .55)}<path d="M252 388 C246 300 256 222 312 200 C372 182 412 214 414 276 C416 344 392 378 330 386 C298 390 274 390 262 388" fill="none" stroke="#7b3fa0" stroke-width="14" opacity=".18" stroke-linecap="round"/><path class="ar pur" d="M252 388 C246 300 256 222 312 200 C372 182 412 214 414 276 C416 344 392 378 330 386" marker-end="url(#mPur)"/>${tag(320, 46, 'Đun phía dưới, lệch một bên → dòng đối lưu', 'ink')}</g>`;
+      s += badge(226, 418, 1);
+    }
+    return svg(s, 'Bình thủy tinh chứa nước và các vị trí có thể đặt nguồn nhiệt');
+  },
+  radiation(o = {}) {
+    let s = `<rect x="30" y="392" width="580" height="8" rx="4" fill="#d5e2de"/>`;
+    s += `<rect x="246" y="230" width="8" height="164" fill="#7d8d93"/><rect x="214" y="384" width="72" height="12" rx="4" fill="#5f7178"/><circle cx="250" cy="200" r="80" fill="url(#gGlow)"/><circle cx="250" cy="200" r="30" fill="url(#gBulb)" stroke="#e3a13d" stroke-width="2"/>`;
+    const flask = (x, fill, stroke) => `<g filter="url(#fSh)"><rect x="${x - 36}" y="254" width="72" height="138" rx="12" fill="${fill}" stroke="${stroke}" stroke-width="2"/><rect x="${x - 14}" y="240" width="28" height="18" rx="4" fill="#6b5a4c"/><rect x="${x - 4}" y="176" width="8" height="70" rx="4" fill="#fbfdfd" stroke="#a9bcbf" stroke-width="1.5"/><rect x="${x - 2}" y="226" width="4" height="22" fill="#e0533a"/></g>`;
+    s += flask(140, 'url(#gBlack)', '#111') + flask(490, 'url(#gShiny)', '#9fb0b6');
+    if (!o.bare) {
+      s += `<path class="ar ink thin" d="M146 426 H244" marker-start="url(#mInk)" marker-end="url(#mInk)"/><path class="ar ink thin" d="M256 426 H484" marker-start="url(#mInk)" marker-end="url(#mInk)"/><g stroke="#5f8b89" stroke-width="1.5" stroke-dasharray="4 4"><path d="M140 394V436M250 394V436M490 394V436"/></g>`;
+      s += lbl(195, 418, 'd1', 'lb-b') + lbl(370, 418, 'd2', 'lb-b');
+      s += lbl(140, 464, 'Bình mặt ngoài đen', 'lb-s') + lbl(490, 464, 'Bình mặt ngoài sáng bóng', 'lb-s') + tag(250, 102, 'Đèn – nguồn bức xạ nhiệt');
+    }
+    if (o.rev) s += `<g class="rv"><rect x="324" y="254" width="72" height="138" rx="12" fill="none" stroke="#195658" stroke-width="2.5" stroke-dasharray="7 6"/><path class="ar ink" d="M470 238 C440 206 398 206 372 236" marker-end="url(#mInk)"/>${tag(470, 172, 'Dời bình để d1 = d2', 'ink')}</g>`;
+    return svg(s, 'Hai bình đen và sáng bóng đặt cách nguồn nhiệt những khoảng khác nhau');
+  },
+  labSet() {
+    let s = `<g transform="translate(0 6) scale(.5)">${DIAG.pins({ bare: true }).replace(/^<svg[^>]*>|<\/svg>$/g, '')}</g>`;
+    s += `<g transform="translate(320 6) scale(.5)">${DIAG.beaker({ bare: true }).replace(/^<svg[^>]*>|<\/svg>$/g, '')}</g>`;
+    s += `<g transform="translate(160 246) scale(.5)">${DIAG.radiation({ bare: true }).replace(/^<svg[^>]*>|<\/svg>$/g, '')}</g>`;
+    s += `<path d="M320 24 V232 M40 244 H600" stroke="#dbe8e5" stroke-width="2"/>`;
+    s += tag(160, 240, 'Thanh kim loại, đinh ghim, sáp') + tag(480, 240, 'Bình nước, nguồn nhiệt') + tag(320, 476, 'Hai bình khác bề mặt, nguồn bức xạ');
+    return svg(s, 'Bộ dụng cụ thí nghiệm về sự truyền nhiệt', '0 0 640 500');
+  },
+  intro4() {
+    let s = `<rect x="56" y="232" width="128" height="150" rx="12" fill="url(#gGlass)" stroke="#8fb6c4" stroke-width="3"/><rect x="63" y="262" width="114" height="114" rx="8" fill="url(#gHot)"/><path class="steam" d="M96 222 q-10 -16 0 -32 q10 -16 0 -32"/><path class="steam" d="M140 222 q10 -16 0 -32 q-10 -16 0 -32"/>`;
+    s += thermo(120, 120, 356, 90).replace(/<g class="tg[\s\S]*<\/g>$/, '');
+    s += lbl(120, 418, 'Theo dõi nhiệt độ', 'lb-s') + lbl(120, 440, 'theo thời gian', 'lb-s');
+    const X = t => 290 + t * 30, Y = T => 340 - (T - 70) * 10.4;
+    let g = '';
+    for (let T = 70; T <= 95; T += 5) g += `<path d="M290 ${Y(T)} H600" stroke="#e3ece9"/>` + lbl(280, Y(T) + 5, T, 'lb-s', 'end');
+    for (let t = 0; t <= 10; t += 2) g += lbl(X(t), 362, t, 'lb-s');
+    s += g + `<path d="M290 70 V340 H606" fill="none" stroke="#5f8b89" stroke-width="2"/>` + lbl(290, 58, '°C', 'lb-s', 'middle') + lbl(612, 384, 'phút', 'lb-s', 'end');
+    const pts = [[0, 90], [2, 86.5], [4, 83], [6, 80], [8, 77.5], [10, 75]];
+    s += `<polyline points="${pts.map(p => X(p[0]) + ',' + Y(p[1])).join(' ')}" fill="none" stroke="#e0612b" stroke-width="3.5" stroke-linejoin="round"/>` + pts.map(p => `<circle cx="${X(p[0])}" cy="${Y(p[1])}" r="5" fill="#fff" stroke="#e0612b" stroke-width="3"/>`).join('');
+    s += `<g stroke="#195658" stroke-width="1.5" stroke-dasharray="5 5"><path d="M290 ${Y(90)} H612"/><path d="M${X(10)} ${Y(75)} H612"/></g><path d="M612 ${Y(90)} h8 V${Y(75)} h-8" fill="none" stroke="#195658" stroke-width="2.5"/>`;
+    s += tag(500, 166, 'ΔT = 90 − 75 = 15 °C', 'hot') + `<path d="M290 396 v-8 H590 v8" fill="none" stroke="#195658" stroke-width="2.5"/>` + tag(440, 412, 'Δt = 10 phút', 'ink');
+    s += tag(400, 462, 'Ví dụ: v = 15 : 10 = 1,5 °C/phút');
+    return svg(s, 'Ví dụ đồ thị nhiệt độ giảm theo thời gian');
+  },
+  cups(o = {}) {
+    const cup = (cx, fillOp) => `<rect x="${cx - 64}" y="226" width="128" height="150" rx="12" fill="url(#gGlass)" stroke="#8fb6c4" stroke-width="3" filter="url(#fSh)"/><rect x="${cx - 57}" y="250" width="114" height="120" rx="8" fill="url(#gHot)" opacity="${fillOp}"/>`;
+    let s = `<rect x="40" y="378" width="560" height="6" rx="3" fill="#d5e2de"/>`;
+    s += cup(180, 1) + `<path class="steam" d="M150 216 q-10 -16 0 -32 q10 -16 0 -32"/><path class="steam" d="M184 212 q10 -16 0 -32 q-10 -16 0 -32"/>` + thermo(214, 120, 352, 80);
+    s += cup(460, .6) + `<path class="steam" d="M440 216 q-8 -12 0 -24 q8 -12 0 -24" opacity=".5"/>` + thermo(494, 120, 352, 56);
+    s += `<path class="ar ink thin" d="M258 300 H382" stroke-dasharray="8 7" marker-end="url(#mInk)"/><circle cx="320" cy="262" r="16" fill="#fff" stroke="#195658" stroke-width="2.5"/><path d="M320 252 V262 L328 268" fill="none" stroke="#195658" stroke-width="2.5" stroke-linecap="round"/>` + lbl(320, 334, '12 phút', 'lb-b');
+    s += lbl(180, 414, 'Ban đầu (t = 0)', 'lb-b') + lbl(460, 414, 'Sau 12 phút', 'lb-b');
+    if (o.rev) s += `<g class="rv">${tag(320, 456, o.mode === 2 ? 'v = 24 : 12 = 2 °C/phút' : 'ΔT = 80 − 56 = 24 °C', 'hot')}</g>`;
+    return svg(s, 'Cùng một cốc nước tại hai thời điểm: ban đầu 80 °C, sau 12 phút 56 °C');
+  },
+  roofCut(o = {}) {
+    let s = `<rect x="0" y="0" width="640" height="300" fill="#fff"/><circle cx="64" cy="54" r="26" fill="url(#gBulb)"/>`;
+    s += `<g class="ar hot thin"><path d="M150 26 V76" marker-end="url(#mHot)"/><path d="M250 26 V76" marker-end="url(#mHot)"/><path d="M350 26 V76" marker-end="url(#mHot)"/><path d="M450 26 V76" marker-end="url(#mHot)"/></g>`;
+    let wave = 'M40 96'; for (let i = 0; i < 14; i++) wave += ' q20 -14 40 0';
+    s += `<path d="${wave} V112 H40Z" fill="url(#gRoof)" stroke="#7d8f95" stroke-width="2"/>`;
+    s += `<text x="612" y="104" text-anchor="end" class="lb-s">Tấm tôn</text><text x="612" y="206" text-anchor="end" class="lb-s">Trần nhà</text><rect x="40" y="172" width="560" height="14" fill="#e9e1d1" stroke="#cfc4ad"/>`;
+    if (o.rev) {
+      s += `<g class="rv"><rect x="40" y="114" width="560" height="56" fill="url(#pWool)"/><rect x="40" y="114" width="560" height="56" fill="#f6e3a3" opacity=".55"/><text x="320" y="148" text-anchor="middle" class="lb-b">Lớp vật liệu cách nhiệt</text><path class="ar hot thin" d="M320 192 V222" marker-end="url(#mHot)" opacity=".45"/>${tag(320, 262, 'Lớp cách nhiệt cản trở dẫn nhiệt → ít nhiệt vào nhà', 'ink')}</g>`;
+    } else {
+      s += `<text x="320" y="148" text-anchor="middle" class="lb-s">Khoảng trống dưới mái</text><g class="ar hot"><path d="M180 192 V232" marker-end="url(#mHot)"/><path d="M320 192 V232" marker-end="url(#mHot)"/><path d="M460 192 V232" marker-end="url(#mHot)"/></g>${tag(320, 268, 'Mặt cắt mái hiện tại: nóng truyền xuống phòng')}`;
+    }
+    return svg(s, 'Mặt cắt mái tôn', '0 0 640 300');
+  },  flaskCut() {
+    let s = `<ellipse cx="230" cy="456" rx="120" ry="10" fill="#0b2e2c" opacity=".08"/>`;
+    s += `<rect x="142" y="92" width="176" height="358" rx="34" fill="url(#gMetal)" filter="url(#fSh)"/>`;
+    s += `<rect x="156" y="108" width="148" height="326" rx="26" fill="#f4f8f9"/><rect x="156" y="108" width="148" height="326" rx="26" fill="url(#pDots)"/>`;
+    s += `<rect x="170" y="122" width="120" height="298" rx="20" fill="url(#gSilver)" stroke="#b9c6cb" stroke-width="2"/>`;
+    s += `<rect x="180" y="170" width="100" height="240" rx="14" fill="url(#gTea)" opacity=".9"/><path d="M180 176 q12.5 -5 25 0 t25 0 t25 0 t25 0" fill="none" stroke="#fff" stroke-width="2" opacity=".6"/>`;
+    s += `<rect x="178" y="68" width="104" height="62" rx="12" fill="#3f4b50"/><rect x="166" y="52" width="128" height="26" rx="10" fill="#56646a"/>`;
+    s += lbl(230, 300, 'Nước nóng', 'lb-w');
+    const L = (x1, y1, y, t) => `<path class="ld" d="M${x1} ${y1} L388 ${y} H404" stroke="#195658"/><circle cx="${x1}" cy="${y1}" r="4" fill="#195658"/>` + tag(404 + (t.length * 8.7 + 26) / 2, y, t);
+    s += `<g class="rv">${L(282, 70, 66, 'Nắp kín')}${L(316, 150, 146, 'Hai lớp vỏ')}${L(297, 250, 226, 'Khoảng chân không')}${L(288, 340, 306, 'Bề mặt phản xạ')}</g>`;
+    s += `<g class="rv">${tag(470, 380, 'Hạn chế cả dẫn nhiệt,', 'hot')}${tag(470, 416, 'đối lưu và bức xạ nhiệt', 'hot')}</g>`;
+    return svg(s, 'Sơ đồ cắt lớp bình giữ nhiệt');
+  },
+  /* Hình SVG thay thế khi ảnh thực tế không tải được */
+  potPlain() { return DIAG.potSide({ plain: true }); },
+  roomPlain() { return DIAG.room({ plain: true }); },
+  teaPlain() {
+    const s = `<rect x="230" y="120" width="180" height="250" rx="22" fill="url(#gGlass)" stroke="#8fb6c4" stroke-width="3"/><rect x="242" y="160" width="156" height="200" rx="14" fill="url(#gTea)"/><rect x="330" y="80" width="12" height="230" rx="6" fill="url(#gMetal)" transform="rotate(10 336 200)"/><path class="steam" d="M280 110 q-12 -20 0 -40 q12 -20 0 -40"/><path class="steam" d="M370 110 q12 -20 0 -40 q-12 -20 0 -40"/><ellipse cx="320" cy="382" rx="150" ry="16" fill="#dfe9ec"/>`;
+    return svg(s, 'Cốc trà nóng có thìa kim loại');
+  },
+  panPlain() {
+    const s = `<ellipse cx="250" cy="250" rx="170" ry="120" fill="url(#gMetal)" filter="url(#fSh)"/><ellipse cx="250" cy="246" rx="150" ry="102" fill="#5d6a70"/><rect x="410" y="232" width="190" height="30" rx="15" fill="#b8c3c7" stroke="#8d9aa0" stroke-width="2"/>`;
+    return svg(s, 'Chiếc chảo nhìn từ trên xuống', '60 110 560 280');
+  },
+  housePlain() {
+    let wave = 'M90 200'; for (let i = 0; i < 12; i++) wave += ' l20 -6 l20 6';
+    const s = `<rect x="0" y="0" width="640" height="480" fill="#dff0f8"/><circle cx="540" cy="80" r="36" fill="url(#gBulb)"/><rect x="0" y="380" width="640" height="100" fill="#d8c8a8"/><rect x="120" y="210" width="400" height="172" fill="#f2b8b0"/><path d="M80 214 L320 140 L560 214 Z" fill="url(#gRoof)" stroke="#7d8f95" stroke-width="3"/><path d="${wave}" fill="none" stroke="#7d8f95" stroke-width="2" opacity=".6"/><rect x="290" y="282" width="60" height="100" fill="#3e4a4f"/><rect x="170" y="260" width="70" height="60" fill="#6fae8c"/><rect x="400" y="260" width="70" height="60" fill="#6fae8c"/>`;
+    return svg(s, 'Ngôi nhà mái tôn');
+  },
+  flaskPlain() {
+    const s = `<ellipse cx="320" cy="452" rx="110" ry="10" fill="#0b2e2c" opacity=".08"/><rect x="236" y="96" width="168" height="352" rx="30" fill="url(#gMetal)" filter="url(#fSh)"/><rect x="236" y="190" width="168" height="18" fill="#2f3a3e"/><rect x="250" y="56" width="140" height="60" rx="14" fill="#56646a"/>`;
+    return svg(s, 'Bình giữ nhiệt');
+  }
+};
+
+/* Lớp chú thích đặt lên ảnh thực tế (vị trí theo %) */
+const OVERLAYS = {
+  intro1: () => `<span class="chip-o" style="left:50%;top:9%"><i class="d rad"></i>Bếp nóng toả nhiệt ra xung quanh</span><span class="chip-o" style="left:48%;top:50%"><i class="d conv"></i>Nước nóng di chuyển thành dòng</span><span class="chip-o" style="left:50%;top:91%"><i class="d cond"></i>Đáy nồi kim loại nóng lên</span>`,
+  pan: rev => `<span class="ring-o" style="left:78%;top:52%;width:42%;height:22%"></span><span class="chip-o" style="left:78%;top:70%">Cán chảo</span>` + (rev ? `<span class="chip-o hot" style="left:40%;top:10%">Cán gỗ dẫn nhiệt kém → tay ít bị nóng</span>` : ''),
+  house: () => `<span class="chip-o" style="left:58%;top:30%">Mái tôn</span><span class="chip-o" style="left:22%;top:10%">Trưa hè nắng nóng</span>`,
+  flask: () => `<span class="chip-o" style="left:50%;top:93%">Bình giữ nhiệt nhìn từ bên ngoài</span>`
+};
+
+/* ===================== ẢNH: TẢI, DỰ PHÒNG, KHÔNG NHẢY BỐ CỤC ===================== */
+function imgTag(key) {
+  const a = IMAGE_ASSETS[key];
+  return `<img data-key="${key}" data-try="0" src="${a.urls[0]}" alt="${a.alt}" decoding="async" draggable="false">`;
+}
+function hookImages(root) {
+  root.querySelectorAll('img[data-key]').forEach(img => {
+    const box = img.closest('.media,.tile');
+    const done = () => box && box.classList.remove('loading');
+    if (img.complete && img.naturalWidth) { done(); return; }
+    box && box.classList.add('loading');
+    img.addEventListener('load', done);
+    img.addEventListener('error', () => {
+      const a = IMAGE_ASSETS[img.dataset.key];
+      const n = +img.dataset.try + 1;
+      if (n < a.urls.length) { img.dataset.try = n; img.src = a.urls[n]; return; }
+      if (!box) return;
+      box.classList.remove('loading'); box.classList.add('fallback');
+      // chú thích được đặt theo toạ độ của ảnh gốc → bỏ đi khi dùng hình dự phòng
+      box.querySelectorAll('.chip-o,.ring-o').forEach(n => n.remove());
+      if (box.classList.contains('media')) { box.removeAttribute('data-ar'); box.style.width = '100%'; box.style.height = '100%'; }
+      img.replaceWith(Object.assign(document.createElement('div'), { innerHTML: DIAG[a.fallback]() }).firstElementChild);
+    });
+  });
+}
+const preloaded = new Set();
+function assetsOfScreen(scr) {
+  if (!scr) return [];
+  const v = scr.phase === 'intro' ? GROUPS[scr.g].intro.visual : GROUPS[scr.g].questions[scr.q].visual;
+  if (v.type === 'photo') return [v.asset];
+  if (v.type === 'collage') return v.assets.map(x => x[0]);
+  return [];
+}
+function preload() {
+  const seq = SCREENS, i = curScreenIndex();
+  [seq[i], seq[i + 1]].forEach(scr => assetsOfScreen(scr).forEach(k => { if (preloaded.has(k)) return; preloaded.add(k); const im = new Image(); im.decoding = 'async'; im.src = IMAGE_ASSETS[k].urls[0]; }));
+}
+
+/* ===================== HÌNH MINH HOẠ ===================== */
+function visualHTML(v, rev, q) {
+  if (v.type === 'svg') return `<div class="mbox svgbox">${DIAG[v.name]({ rev, mode: v.mode })}</div>`;
+  if (v.type === 'photo') {
+    if (rev && v.revSvg) return `<div class="mbox svgbox">${DIAG[v.revSvg]({ rev: true })}</div>`;
+    const a = IMAGE_ASSETS[v.asset];
+    const ov = v.overlay ? OVERLAYS[v.overlay](rev) : '';
+    const photo = `<div class="mbox"><div class="media" data-ar="${a.ar}">${imgTag(v.asset)}${ov}</div></div>`;
+    if (v.stack) return `<div class="vstack">${photo}<div class="scard">${DIAG[v.stack]({ rev })}</div></div>`;
+    return photo;
+  }
+  if (v.type === 'collage') return `<div class="collage n${v.assets.length}">${v.assets.map(([k, c]) => `<figure class="tile">${imgTag(k)}<figcaption>${c}</figcaption></figure>`).join('')}</div>`;
+  if (v.type === 'chart') return chartHTML(rev);
+  return '';
+}
+function fitMedia() {
+  document.querySelectorAll('.media[data-ar]').forEach(m => {
+    const box = m.parentElement, cs = getComputedStyle(box);
+    const bw = box.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    const bh = box.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+    if (bw <= 0 || bh <= 0) return;
+    const ar = parseFloat(m.dataset.ar);
+    let w = bw, h = bw / ar;
+    if (h > bh) { h = bh; w = bh * ar; }
+    m.style.width = Math.floor(w) + 'px'; m.style.height = Math.floor(h) + 'px';
+  });
+}
+
+/* Biểu đồ đường dựng từ chính bảng số liệu COOL (một nguồn dữ liệu) */
+function chartHTML(rev) {
+  const t = COOL.time, S = COOL.series;
+  const x0 = 64, x1 = 576, yTop = 22, yBot = 300, Tmin = 45, Tmax = 80;
+  const X = v => x0 + (v - t[0]) / (t[t.length - 1] - t[0]) * (x1 - x0);
+  const Y = T => yBot - (T - Tmin) / (Tmax - Tmin) * (yBot - yTop);
+  let g = '';
+  for (let T = Tmin; T <= Tmax; T += 5) g += `<path d="M${x0} ${Y(T)} H${x1}" stroke="#e3ece9"/>` + lbl(x0 - 10, Y(T) + 5, T, 'lb-s', 'end');
+  t.forEach(v => { g += lbl(X(v), yBot + 22, v, 'lb-s'); });
+  g += `<path d="M${x0} ${yTop - 6} V${yBot} H${x1 + 8}" fill="none" stroke="#5f8b89" stroke-width="2"/>`;
+  g += lbl((x0 + x1) / 2, yBot + 46, 'Thời gian (phút)', 'lb-s') + `<text x="18" y="${(yTop + yBot) / 2}" text-anchor="middle" class="lb-s" transform="rotate(-90 18 ${(yTop + yBot) / 2})">Nhiệt độ (°C)</text>`;
+  const mark = (s, x, y, r) => s.shape === 'square' ? `<rect x="${x - r}" y="${y - r}" width="${2 * r}" height="${2 * r}" rx="2" fill="#fff" stroke="${s.color}" stroke-width="3"/>` : s.shape === 'triangle' ? `<path d="M${x} ${y - r - 2} L${x + r + 2} ${y + r} L${x - r - 2} ${y + r}Z" fill="#fff" stroke="${s.color}" stroke-width="3" stroke-linejoin="round"/>` : `<circle cx="${x}" cy="${y}" r="${r}" fill="#fff" stroke="${s.color}" stroke-width="3"/>`;
+  S.forEach(s => {
+    g += `<polyline points="${s.values.map((T, i) => X(t[i]) + ',' + Y(T)).join(' ')}" fill="none" stroke="${s.color}" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round"/>`;
+    s.values.forEach((T, i) => { g += `<g class="pt" data-tip="${s.label} – ${t[i]} phút: ${T} °C" data-x="${X(t[i])}" data-y="${Y(T)}">${mark(s, X(t[i]), Y(T), 5.5)}<circle class="hit" cx="${X(t[i])}" cy="${Y(T)}" r="14"/></g>`; });
+  });
+  // chú giải
+  g += `<rect x="${x0 + 14}" y="196" width="148" height="92" rx="10" fill="#fff" stroke="#dbe8e5"/>`;
+  S.forEach((s, i) => { const y = 218 + i * 26; g += `<path d="M${x0 + 28} ${y} H${x0 + 58}" stroke="${s.color}" stroke-width="3.5"/>${mark(s, x0 + 43, y, 5)}` + lbl(x0 + 70, y + 6, s.label, 'lb-b', 'start'); });
+  if (rev) S.forEach(s => { const T = s.values[s.values.length - 1]; g += `<g class="rv"><circle cx="${x1}" cy="${Y(T)}" r="12" fill="${s.color}" opacity=".22"/>${tag(x1 - 64, Y(T) + (s.id === 'B' ? 0 : s.id === 'C' ? -6 : 8), `${s.id}: ΔT = ${s.values[0] - T} °C`)}</g>`; });
+  const head = `<tr><th>Thời gian (phút)</th>${t.map((v, i) => `<td${rev && i === t.length - 1 ? ' class="hl"' : ''}>${v}</td>`).join('')}</tr>`;
+  const rows = S.map(s => `<tr><th><span class="sw" style="background:${s.color}"></span>${s.label} (°C)</th>${s.values.map((T, i) => `<td${rev && i === t.length - 1 ? ' class="hl"' : ''}>${T}</td>`).join('')}</tr>`).join('');
+  return `<div class="chartbox"><table class="dt" aria-label="Bảng số liệu nhiệt độ ba cốc nước">${head}${rows}</table><div class="chwrap" id="chwrap">${svg(g, 'Biểu đồ nhiệt độ của cốc A, B, C theo thời gian', '0 0 600 350').replace('class="dg"', 'class="dg chart"')}<div class="tip" id="tip" hidden></div></div><div class="note">Số liệu giả định phục vụ luyện tập.</div></div>`;
+}
+function hookChart() {
+  const wrap = $('chwrap'); if (!wrap) return;
+  const tip = $('tip'), sv = wrap.querySelector('svg');
+  const show = g => {
+    const vb = sv.viewBox.baseVal, r = sv.getBoundingClientRect(), wr = wrap.getBoundingClientRect();
+    const sc = Math.min(r.width / vb.width, r.height / vb.height), ox = (r.width - vb.width * sc) / 2, oy = (r.height - vb.height * sc) / 2;
+    tip.textContent = g.dataset.tip; tip.hidden = false;
+    tip.style.left = (r.left - wr.left + ox + g.dataset.x * sc) + 'px'; tip.style.top = (r.top - wr.top + oy + g.dataset.y * sc) + 'px';
+  };
+  wrap.querySelectorAll('.pt').forEach(g => { g.addEventListener('pointerenter', () => show(g)); g.addEventListener('pointerdown', () => show(g)); g.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') tip.hidden = true; }); });
+}
+
+/* ===================== TRÌNH TỰ MÀN HÌNH ===================== */
+const SCREENS = [];
+GROUPS.forEach((g, gi) => { SCREENS.push({ phase: 'intro', g: gi }); g.questions.forEach((q, qi) => SCREENS.push({ phase: 'question', g: gi, q: qi })); });
+function curScreenIndex() { return SCREENS.findIndex(s => s.g === state.groupIndex && s.phase === state.phase && (s.phase === 'intro' || s.q === state.questionIndex)); }
+
+/* ===================== RENDER ===================== */
+const stage = $('stage'), ctx = $('ctx'), foot = $('foot');
+function setCols(l, rowV) { stage.dataset.l = l; stage.style.setProperty('--rowV', (rowV || 32) + '%'); applyCols(); }
+function applyCols() {
+  const de = document.documentElement; let l = +stage.dataset.l || 46;
+  if (de.dataset.fit === 'regular' && de.clientHeight < 640) l -= 6; else if (de.dataset.fit === 'short') l -= 4;
+  stage.style.setProperty('--colL', l + 'fr'); stage.style.setProperty('--colR', (100 - l) + 'fr');
+}
+function enter() { if (reduce) return; stage.classList.remove('enter'); void stage.offsetWidth; stage.classList.add('enter'); }
+function btn(cls, html, fn, opts = {}) { const b = el('button', cls, html); b.type = 'button'; if (opts.id) b.id = opts.id; if (opts.disabled) b.disabled = true; if (opts.label) b.setAttribute('aria-label', opts.label); b.addEventListener('click', fn); return b; }
+function kbHint(html) { return el('div', 'kb', html); }
+
+function render() {
+  if (state.phase === 'intro') renderIntro();
+  else if (state.phase === 'question') renderQuestion(false);
+  else if (state.phase === 'review') renderQuestion(true);
+  else showResult();
+}
+
+function renderIntro() {
+  state.showingResult = false; state.renderedQ = null;
+  const g = GROUPS[state.groupIndex], it = g.intro;
+  ctx.innerHTML = `<span class="chip dark">DẠNG ${pad2(state.groupIndex + 1)}/${pad2(GROUPS.length)}</span><span class="ctx-t">${g.title}</span><span class="chip">PHƯƠNG PHÁP GIẢI</span>`;
+  setCols(it.split || 46, 30);
+  stage.innerHTML = '';
+  const vis = el('div', 'vis', visualHTML(it.visual, false));
+  const pane = el('section', 'pane mid'); pane.id = 'pane'; pane.setAttribute('aria-label', 'Phương pháp giải');
+  pane.innerHTML = `<div class="kick">DẠNG ${pad2(state.groupIndex + 1)}/${pad2(GROUPS.length)} · PHƯƠNG PHÁP GIẢI</div><h2 class="gt">${g.title}</h2><p class="lead">${it.description}</p>` +
+    `<ol class="steps">${it.methods.map((m, i) => `<li><span class="n">${i + 1}</span><span><b>Bước ${i + 1}.</b> ${m}</span></li>`).join('')}</ol>` + extraHTML(it.extra);
+  stage.append(vis, pane);
+  foot.innerHTML = '';
+  if (state.groupIndex > 0) foot.append(btn('ghost', '← Quay lại', goPrev));
+  foot.append(kbHint('Đọc kĩ phương pháp trước khi làm bài'));
+  foot.append(btn('next', 'BẮT ĐẦU 3 CÂU HỎI →', goNext, { id: 'nb' }));
+  afterRender(vis);
+  YK.section(g.id);
+}
+function extraHTML(x) {
+  if (!x) return '';
+  if (x.type === 'table') return `<table class="mt"><tr>${x.head.map(h => `<th>${h.toUpperCase()}</th>`).join('')}</tr>${x.rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</table>`;
+  if (x.type === 'flow') return `<div class="flow">${x.items.map((f, i) => (i ? '<span class="fa">→</span>' : '') + `<div class="fc"><b>${f[0]}</b>${f[1]}</div>`).join('')}</div>`;
+  if (x.type === 'fair') return `<div class="fair">${x.items.map((f, i) => `<div class="c${i + 1}"><b>${f[0]}</b>${f[1]}</div>`).join('')}</div>`;
+  if (x.type === 'formula') return `<div class="box"><div class="fm">ΔT = T<sub>ban đầu</sub> − T<sub>sau</sub> <small>(°C)</small></div><div class="fm">v<sub>tb</sub> = ΔT / Δt <small>(°C/phút hoặc °C/giây)</small></div><div class="lg">ΔT: độ giảm nhiệt độ · Δt: thời gian khảo sát</div></div><div class="side-note">Nội dung bổ trợ năng lực xử lí số liệu thực nghiệm, không phải công thức nhiệt học nâng cao.</div>`;
+  return '';
+}
+
+function currentQuestion() { return state.phase === 'review' ? ALLQ[state.reviewIndex] : GROUPS[state.groupIndex].questions[state.questionIndex]; }
+
+function renderQuestion(review) {
+  state.showingResult = false;
+  const q = currentQuestion(), g = GROUPS[q.gi], ans = state.answers[q.id], order = state.optionOrders[q.id];
+  if (!review && ans) state.selectedOption = ans.selected;
+  if (!review && state.renderedQ !== q.id) { if (!ans) state.selectedOption = null; state.changes = 0; }
+  state.renderedQ = review ? null : q.id;
+  ctx.innerHTML = review
+    ? `<span class="chip dark">XEM LẠI BÀI LÀM</span><span class="ctx-t">Dạng ${pad2(q.gi + 1)} – ${g.title}</span><span class="chip">CÂU ${pad2(state.reviewIndex + 1)}/${TOTAL}</span>`
+    : `<span class="chip dark">DẠNG ${pad2(q.gi + 1)}/${pad2(GROUPS.length)}</span><span class="ctx-t">${g.title}</span><span class="chip">CÂU ${pad2(q.qi + 1)}/${pad2(g.questions.length)}</span>`;
+  setCols(q.split || 42, q.visual.type === 'chart' ? 44 : 32);
+  stage.innerHTML = '';
+  const vis = el('div', 'vis', visualHTML(q.visual, !!ans, q)); vis.id = 'vis';
+  const pane = el('section', 'pane mid'); pane.id = 'pane'; pane.setAttribute('aria-label', 'Câu hỏi');
+  pane.innerHTML = `<h2 class="q" id="qt">${nbsp(q.question)}</h2><div class="hint">${ans ? 'Câu đã kiểm tra – xem lại lời giải bên dưới.' : 'Chọn một đáp án, sau đó nhấn <b>Kiểm tra đáp án</b>.'}</div>`;
+  const list = el('div', 'answers'); list.setAttribute('role', 'radiogroup'); list.setAttribute('aria-labelledby', 'qt');
+  order.forEach((orig, pos) => {
+    const b = el('button', 'ans'); b.type = 'button'; b.dataset.pos = pos; b.setAttribute('role', 'radio'); b.setAttribute('aria-checked', 'false');
+    b.innerHTML = `<span class="lt">${LETTERS[pos]}</span><span class="tx">${nbsp(q.options[orig])}</span>`;
+    b.addEventListener('click', () => selectOption(pos));
+    list.appendChild(b);
+  });
+  const fb = el('div', 'fb'); fb.id = 'fb'; fb.setAttribute('aria-live', 'polite');
+  pane.append(list, fb);
+  stage.append(vis, pane);
+  foot.innerHTML = '';
+  if (review) {
+    foot.append(btn('ghost', '← Câu trước', goPrev, { disabled: state.reviewIndex === 0 }));
+    foot.append(el('div', 'spacer'));
+    foot.append(btn('ghost', 'Về kết quả', () => { state.phase = 'result'; render(); }));
+    foot.append(btn('next', state.reviewIndex === TOTAL - 1 ? 'VỀ KẾT QUẢ' : 'CÂU SAU →', goNext, { id: 'nb' }));
+  } else {
+    foot.append(btn('ghost', '← Quay lại', goPrev));
+    foot.append(kbHint('Phím <kbd>A</kbd>–<kbd>D</kbd> chọn · <kbd>Enter</kbd> kiểm tra / tiếp tục'));
+    foot.append(btn('next', '', primaryAction, { id: 'nb' }));
+  }
+  if (ans) applyAnswer(ans, false);
+  else if (state.selectedOption != null) markSelected();
+  updatePrimary();
+  afterRender(vis);
+  if (!review && !ans) YK.itemShown(q.id);
+}
+
+function updatePrimary() {
+  const nb = $('nb'); if (!nb || state.phase !== 'question') return;
+  const q = currentQuestion(), ans = state.answers[q.id];
+  if (!ans) { nb.textContent = 'KIỂM TRA ĐÁP ÁN'; nb.disabled = state.selectedOption == null; return; }
+  nb.disabled = false;
+  const lastQ = q.qi === GROUPS[q.gi].questions.length - 1, lastG = q.gi === GROUPS.length - 1;
+  nb.textContent = !lastQ ? 'CÂU TIẾP THEO →' : !lastG ? 'CHUYỂN SANG DẠNG TIẾP THEO →' : 'XEM KẾT QUẢ LUYỆN TẬP →';
+}
+function markSelected() {
+  const order = state.optionOrders[currentQuestion().id];
+  stage.querySelectorAll('.ans').forEach(b => { const on = order[+b.dataset.pos] === state.selectedOption; b.classList.toggle('sel', on); b.setAttribute('aria-checked', on ? 'true' : 'false'); });
+}
+
+function selectOption(pos) {
+  if (state.phase !== 'question') return;
+  const q = currentQuestion();
+  if (state.answers[q.id]) return;              // đã kiểm tra: không cho đổi
+  const orig = state.optionOrders[q.id][pos];
+  if (orig == null) return;
+  if (state.selectedOption != null && state.selectedOption !== orig) state.changes++;
+  state.selectedOption = orig;
+  markSelected(); updatePrimary();
+}
+
+function checkAnswer() {
+  if (state.phase !== 'question') return;
+  const q = currentQuestion();
+  if (state.answers[q.id] || state.selectedOption == null) return;
+  const isCorrect = state.selectedOption === q.correct;
+  const rec = { groupId: q.groupId, questionId: q.id, selected: state.selectedOption, correct: q.correct, isCorrect, checked: true };
+  state.answers[q.id] = rec;                      // chỉ tính một lần trong lượt
+  YK.answer(q.id, { response: { choice: OPT_IDS[state.selectedOption] }, correct: isCorrect, score: isCorrect ? 1 : 0, maxScore: 1, changes: state.changes });
+  applyAnswer(rec, true);
+  // cập nhật hình minh hoạ sang trạng thái "sau khi kiểm tra"
+  const vis = $('vis');
+  if (vis) { vis.innerHTML = visualHTML(q.visual, true, q); if (!reduce) { vis.classList.remove('swap'); void vis.offsetWidth; vis.classList.add('swap'); } hookImages(vis); hookChart(); fitMedia(); }
+  updatePrimary();
+  const nb = $('nb'); if (nb && !reduce) { nb.classList.remove('pulse'); void nb.offsetWidth; nb.classList.add('pulse'); }
+  const f = document.activeElement; if (f && f.classList && f.classList.contains('ans')) f.blur();
+  fitPane();
+  // khung quá nhỏ (vùng nội dung phải tự cuộn): đưa lời giải vào tầm nhìn
+  const p = $('pane'); if (p && p.scrollHeight > p.clientHeight + 1) p.scrollTo({ top: p.scrollHeight, behavior: reduce ? 'auto' : 'smooth' });
+}
+
+function applyAnswer(a, animate) {
+  const q = currentQuestion(), order = state.optionOrders[q.id];
+  const pane = $('pane'); pane.classList.add('locked');
+  const btns = pane.querySelectorAll('.ans');
+  const okPos = order.indexOf(q.correct), selPos = order.indexOf(a.selected);
+  btns.forEach((b, i) => { b.classList.remove('sel'); b.setAttribute('aria-disabled', 'true'); b.setAttribute('aria-checked', i === selPos ? 'true' : 'false'); if (i !== okPos && i !== selPos) b.classList.add('dim'); });
+  btns[okPos].classList.add('ok');
+  if (!a.isCorrect) { btns[selPos].classList.add('bad'); if (animate && !reduce) btns[selPos].classList.add('shake'); }
+  const fb = $('fb');
+  fb.className = 'fb show ' + (a.isCorrect ? 'good' : 'wrong');
+  if (!animate) fb.style.animation = 'none';
+  const head = a.isCorrect ? '✓ Chính xác!' : `✗ Chưa đúng. Đáp án đúng: ${LETTERS[okPos]}. ${q.options[q.correct].replace(/\.$/, '')}`;
+  fb.innerHTML = `<div class="fh">${head}</div><div>${q.explanation}</div><span class="lk">Áp dụng: ${q.link}</span>`;
+  const hint = pane.querySelector('.hint'); if (hint) hint.textContent = 'Đọc lời giải, sau đó nhấn nút bên dưới để tiếp tục.';
+}
+
+function primaryAction() {
+  if (state.phase === 'intro') return goNext();
+  if (state.phase === 'question') { const q = currentQuestion(); return state.answers[q.id] ? goNext() : checkAnswer(); }
+  if (state.phase === 'review') return goNext();
+}
+
+function goNext() {
+  if (state.phase === 'intro') { state.phase = 'question'; state.questionIndex = 0; render(); return; }
+  if (state.phase === 'review') { if (state.reviewIndex < TOTAL - 1) { state.reviewIndex++; render(); } else { state.phase = 'result'; render(); } return; }
+  if (state.phase !== 'question') return;
+  const g = GROUPS[state.groupIndex], q = g.questions[state.questionIndex];
+  if (!state.answers[q.id]) return;               // không cho bỏ qua câu chưa kiểm tra
+  if (state.questionIndex < g.questions.length - 1) { state.questionIndex++; }
+  else if (state.groupIndex < GROUPS.length - 1) { YK.sectionDone(g.id); state.groupIndex++; state.phase = 'intro'; state.questionIndex = 0; }
+  else { YK.sectionDone(g.id); state.phase = 'result'; }
+  render();
+}
+function goPrev() {
+  if (state.phase === 'review') { if (state.reviewIndex > 0) { state.reviewIndex--; render(); } return; }
+  if (state.phase === 'result') { state.groupIndex = GROUPS.length - 1; state.questionIndex = GROUPS[state.groupIndex].questions.length - 1; state.phase = 'question'; render(); return; }
+  if (state.phase === 'question') {
+    if (state.questionIndex > 0) state.questionIndex--; else state.phase = 'intro';
+    render(); return;
+  }
+  if (state.phase === 'intro' && state.groupIndex > 0) { state.groupIndex--; state.phase = 'question'; state.questionIndex = GROUPS[state.groupIndex].questions.length - 1; render(); }
+}
+
+/* ===================== TỔNG KẾT ===================== */
+function showResult() {
+  state.phase = 'result'; state.showingResult = true; state.renderedQ = null;
+  const s = calculateScore(), done = checkedCount(), wrong = done - s, pct = Math.round(s / TOTAL * 100);
+  ctx.innerHTML = `<span class="chip dark">TỔNG KẾT</span><span class="ctx-t">Kết quả luyện tập theo dạng bài</span><span class="chip">${done}/${TOTAL} CÂU</span>`;
+  setCols(40, 34);
+  stage.innerHTML = '';
+  const R = 52, C = 2 * Math.PI * R;
+  const left = el('div', 'rcard');
+  left.innerHTML = `<div class="ring"><svg viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="${R}" fill="none" stroke="#dbe8e5" stroke-width="10"/><circle id="arc" cx="60" cy="60" r="${R}" fill="none" stroke="#2e9d5b" stroke-width="10" stroke-linecap="round" stroke-dasharray="${C}" stroke-dashoffset="${C}"/></svg><div class="num" id="num">0/${TOTAL}<small>CÂU ĐÚNG</small></div></div>` +
+    `<div class="chips"><span class="ok">Đúng: ${s}</span><span class="bad">Chưa đúng: ${wrong}</span><span>Tỉ lệ: ${pct}%</span></div><div class="msg">${resultMessage(s)}</div>`;
+  const right = el('section', 'pane rpane'); right.id = 'pane';
+  const weak = GROUPS.filter(g => groupScore(g) < 2).map(g => 'Dạng ' + pad2(GROUPS.indexOf(g) + 1));
+  right.innerHTML = `<div class="rh3">KẾT QUẢ THEO DẠNG BÀI</div>` + GROUPS.map((g, gi) => {
+    const sc = groupScore(g);
+    return `<div class="rrow"><span class="rn">DẠNG ${pad2(gi + 1)}</span><span class="rt">${g.title}</span><span class="dots">${g.questions.map(q => { const a = state.answers[q.id]; return a ? (a.isCorrect ? '<i class="y" title="Đúng">✓</i>' : '<i class="x" title="Chưa đúng">✗</i>') : '<i style="background:#dbe8e5"></i>'; }).join('')}</span><span class="rs">${sc}/${g.questions.length}</span></div>`;
+  }).join('') + `<div class="rtip">${weak.length ? 'Gợi ý: xem lại phương pháp giải của ' + weak.join(', ') + ' trước khi luyện tập lại.' : 'Kết quả này phản ánh 15 câu của lượt luyện tập hiện tại. Hãy tiếp tục vận dụng phương pháp ở các bài tập khác.'}</div>`;
+  stage.append(left, right);
+  foot.innerHTML = '';
+  foot.append(btn('ghost sm', 'Nguồn ảnh', openCredits));
+  foot.append(el('div', 'spacer'));
+  foot.append(btn('ghost', 'XEM LẠI BÀI LÀM', () => { state.phase = 'review'; state.reviewIndex = 0; render(); }, { disabled: done === 0 }));
+  foot.append(btn('again', '↻ LÀM LẠI', () => resetLesson(false), { id: 'nb' }));
+  enter(); fitPane();
+  const arc = $('arc'), num = $('num'), target = s / TOTAL;
+  if (reduce) { arc.style.strokeDashoffset = C * (1 - target); num.firstChild.nodeValue = s + '/' + TOTAL; }
+  else {
+    const t0 = performance.now(), dur = 1100;
+    const step = now => { const k = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - k, 3); arc.style.strokeDashoffset = C * (1 - target * e); num.firstChild.nodeValue = Math.round(s * e) + '/' + TOTAL; if (k < 1 && state.phase === 'result') requestAnimationFrame(step); };
+    requestAnimationFrame(step);
+  }
+  notifyParent();
+}
+function resultMessage(s) {
+  if (s === TOTAL) return 'Rất tốt! Em đã làm đúng cả 15 câu trong lượt luyện tập này.';
+  if (s >= 12) return 'Tốt lắm! Em vận dụng khá vững các phương pháp. Xem lại các câu chưa đúng để rút kinh nghiệm nhé.';
+  if (s >= 8) return 'Khá! Hãy xem lại lời giải và phương pháp của những dạng còn sai.';
+  return 'Em cần ôn thêm. Hãy đọc lại phương pháp giải từng dạng rồi luyện tập lại nhé.';
+}
+
+/* Gửi kết quả về bài giảng tổng – giữ nguyên payload của file mẫu */
+function notifyParent() {
+  if (state.completionSent || checkedCount() !== TOTAL) return;
+  state.completionSent = true;
+  YK.complete();
+  try {
+    window.parent.postMessage({ type: 'LESSON_MODULE_COMPLETE', module: MODULE_ID, score: calculateScore(), total: TOTAL }, '*');
+  } catch (error) { console.warn('Không thể gửi kết quả về bài giảng', error); }
+}
+
+function resetLesson(first) {
+  state.groupIndex = 0; state.phase = 'intro'; state.questionIndex = 0; state.selectedOption = null; state.changes = 0;
+  state.answers = {}; state.optionOrders = {};
+  ALLQ.forEach(q => { state.optionOrders[q.id] = shuffle([0, 1, 2, 3]); });
+  state.showingResult = false; state.completionSent = false; state.reviewIndex = 0; state.renderedQ = null;
+  if (!first) YK.restart('material');
+  render();
+}
+
+/* ===================== HỘP THOẠI NGUỒN ẢNH ===================== */
+function openCredits() {
+  const used = Object.values(IMAGE_ASSETS);
+  $('dlgB').innerHTML = `<ul>${used.map(a => `<li><b>${a.alt}</b> – “${a.title}”, tác giả <b>${a.author}</b>, giấy phép <a href="${a.licenseUrl}" target="_blank" rel="noopener">${a.license}</a>, nguồn <a href="${a.source}" target="_blank" rel="noopener">Wikimedia Commons</a>.${a.alt2 ? ` Ảnh dự phòng khi ảnh chính không tải được: “${a.alt2.title}”, ${a.alt2.author}, ${a.alt2.license} (<a href="${a.alt2.source}" target="_blank" rel="noopener">nguồn</a>).` : ''}</li>`).join('')}</ul>` +
+    `<p>Chỉnh sửa: dùng ảnh thu nhỏ (rộng 960 px) do Wikimedia cung cấp, cắt khung hiển thị bằng CSS, đặt nhãn chú thích tiếng Việt chồng lên ảnh. Không chỉnh sửa nội dung ảnh gốc.</p>` +
+    `<p>Các sơ đồ khoa học (thanh đồng – đinh ghim, cốc trong chậu nước, nồi nước cắt ngang, thanh gỗ – thanh sắt, phòng có thiết bị sưởi, áo đen – trắng, bình đối lưu, hai bình bức xạ, cốc nước – nhiệt kế, biểu đồ nhiệt độ, mặt cắt mái tôn, mặt cắt bình giữ nhiệt) được dựng bằng SVG riêng cho học liệu. Số liệu biểu đồ là số liệu giả định phục vụ luyện tập.</p>`;
+  $('dlg').hidden = false; $('dlgX').focus();
+}
+function closeCredits() { $('dlg').hidden = true; const b = foot.querySelector('.ghost.sm'); if (b) b.focus(); }
+$('dlgX').addEventListener('click', closeCredits);
+$('dlg').addEventListener('click', e => { if (e.target === $('dlg')) closeCredits(); });
+
+/* ===================== VỪA KHUNG: KHÔNG CUỘN ===================== */
+function afterRender(vis) { enter(); hookImages(stage); hookChart(); fitMedia(); fitPane(); preload(); }
+function fitPane() {
+  const p = $('pane'); if (!p) return;
+  p.style.removeProperty('--fs'); p.classList.remove('two');
+  const over = () => p.scrollHeight > p.clientHeight + 1;
+  if (!over()) return;
+  const fit = document.documentElement.dataset.fit;
+  // không thu chữ dưới ~14px: khung dọc hẹp / rất nhỏ thì để vùng nội dung tự cuộn
+  const minFs = fit === 'portrait' || fit === 'tiny' ? .96 : fit === 'short' ? .9 : .8;
+  const txs = [...p.querySelectorAll('.ans .tx')];
+  const shortAns = txs.length && txs.every(t => t.textContent.length <= 46) && fit !== 'portrait' && fit !== 'tiny';
+  if (shortAns) { const h0 = p.scrollHeight; p.classList.add('two'); if (p.scrollHeight >= h0) p.classList.remove('two'); if (!over()) return; }
+  let fs = 1;
+  while (over() && fs > minFs) { fs = Math.max(minFs, +(fs - .03).toFixed(2)); p.style.setProperty('--fs', fs); }
+  // còn tràn ở khung rất nhỏ: vùng nội dung tự cuộn bên trong (không cắt mất chữ)
+}
+
+function fitMode(w, h) { if (h < 300 || w < 320) return 'tiny'; if (h < 480 && w >= h) return 'short'; if (w / h < .85) return 'portrait'; if (w >= 1600 && h >= 800) return 'large'; return 'regular'; }
+let rq = 0;
+function applyFit() {
+  const de = document.documentElement, m = fitMode(de.clientWidth, de.clientHeight);
+  if (de.dataset.fit !== m) de.dataset.fit = m;
+  cancelAnimationFrame(rq); rq = requestAnimationFrame(() => { applyCols(); fitMedia(); fitPane(); });
+}
+new ResizeObserver(applyFit).observe(document.documentElement);
+new ResizeObserver(() => { cancelAnimationFrame(rq); rq = requestAnimationFrame(() => { fitMedia(); fitPane(); }); }).observe(stage);
+applyFit();
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { fitMedia(); fitPane(); });
+
+/* ===================== SỰ KIỆN ===================== */
+document.addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (!$('dlg').hidden) { if (e.key === 'Escape') closeCredits(); return; }
+  const k = e.key, tgt = e.target;
+  if (k === 'ArrowLeft') { if (state.phase === 'result') return; e.preventDefault(); goPrev(); return; }
+  if (k === 'ArrowRight') {
+    if (state.phase === 'question' && !state.answers[currentQuestion().id]) return;
+    if (state.phase === 'result') return;
+    e.preventDefault(); goNext(); return;
+  }
+  if (k === 'Enter') {
+    if (tgt && tgt.tagName === 'BUTTON' && !tgt.classList.contains('ans')) return; // để nút tự xử lí
+    if (state.phase === 'question' || state.phase === 'intro' || state.phase === 'review') { e.preventDefault(); primaryAction(); }
+    return;
+  }
+  if (state.phase !== 'question') return;
+  let pos = -1;
+  if (/^[a-dA-D]$/.test(k)) pos = k.toUpperCase().charCodeAt(0) - 65;
+  else if (/^[1-4]$/.test(k)) pos = +k - 1;
+  if (pos >= 0) { e.preventDefault(); selectOption(pos); }
+});
+
+function toggleFullscreen() {
+  try {
+    const d = document, de = d.documentElement;
+    if (d.fullscreenElement || d.webkitFullscreenElement) { (d.exitFullscreen || d.webkitExitFullscreen).call(d); return; }
+    if (hasYK() && typeof YK.fullscreen === 'function') { YK.fullscreen(); return; }
+    (de.requestFullscreen || de.webkitRequestFullscreen).call(de);
+  } catch (err) {}
+}
+$('fs').addEventListener('click', toggleFullscreen);
+$('cvFull').addEventListener('click', () => { document.documentElement.classList.add('cover-off'); toggleFullscreen(); });
+$('cvHere').addEventListener('click', () => { document.documentElement.classList.add('cover-off'); fitPane(); });
+document.addEventListener('fullscreenchange', applyFit);
+document.addEventListener('webkitfullscreenchange', applyFit);
+
+/* ===================== KHỞI ĐỘNG ===================== */
+YK.init();
+resetLesson(true);
+// Tham số kiểm thử ?step=N (0–19): chỉ để xem nhanh một màn; không đánh dấu câu là đã làm,
+// nên không thể kích hoạt LESSON_MODULE_COMPLETE khi chưa kiểm tra đủ 15 câu.
+(function () {
+  const n = parseInt(new URLSearchParams(location.search).get('step'), 10);
+  if (n >= 0 && n < SCREENS.length) { const s = SCREENS[n]; state.groupIndex = s.g; state.phase = s.phase; state.questionIndex = s.q || 0; render(); }
+})();
+</script>
+</body>
+</html>
